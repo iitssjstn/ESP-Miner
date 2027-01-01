@@ -34,6 +34,24 @@ import { AddressPipe } from '../../pipes/address.pipe';
 import { SatsPipe } from '../../pipes/sats.pipe';
 import { NgTemplateOutlet } from '@angular/common';
 
+const AUTOTUNE_REASON_LABELS: { [reason: string]: string } = {
+  seeking: 'Searching for the best setting',
+  cooldown: 'Waiting for the last change to settle',
+  overtemp: 'ASIC too hot, reducing',
+  vr_temp: 'Voltage regulator too hot, reducing',
+  power_limit: 'Over the power limit, reducing',
+  error_rate: 'Error rate too high',
+  domain_underperforming: 'Part of the chip is underperforming',
+  hold_power_limit: 'Stopped by power limit',
+  hold_vr_temp: 'Stopped by voltage regulator temperature',
+  hold_input_voltage: 'Stopped by low input voltage',
+  hold_max_temp: 'Stopped by max temperature',
+  hold_max_frequency: 'Stopped by max frequency',
+  hold_sensor_missing: 'Stopped by missing sensor reading',
+  hold_chip_limit: 'Stopped by chip stability limit',
+  hold_error_rate: 'Stopped by error rate',
+};
+
 type PoolLabel = 'Primary' | 'Fallback';
 type MessageType =
   | 'SYSTEM_INFO_ERROR'
@@ -473,6 +491,10 @@ export class HomeComponent implements OnInit, OnDestroy {
   private saveLayout(): void {
     const layout = this.grid.save(false);
     this.storageService.setObject(DASHBOARD_LAYOUT_KEY, layout as object);
+  }
+
+  public autotuneReasonLabel(reason?: string): string {
+    return AUTOTUNE_REASON_LABELS[reason ?? ''] ?? (reason || 'Waiting').replace(/_/g, ' ');
   }
 
   public toggleEditMode(): void {

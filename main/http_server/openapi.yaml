@@ -921,7 +921,7 @@ components:
               enum: [idle, stable, climbing, rescuing, retreating, shaving, held, holding]
             reason:
               type: string
-              description: Current reason for the autotune state or most recent safety decision
+              description: Current reason for the autotune state or most recent safety decision; while holding, hold_* names the limit that stopped the climb
             stableChecks:
               type: integer
               description: Consecutive stable checks since the last corrective action
