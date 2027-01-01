@@ -182,7 +182,7 @@ export class EditComponent implements OnInit, OnDestroy, OnChanges {
           frequency: [info.frequency, [Validators.required]],
           autotuneEnabled: [info.autotuneEnabled == 1],
           autotunePerformanceMode: [info.autotunePerformanceMode == 1],
-          autotuneMaxTemp: [Math.min(info.autotuneMaxTemp, 70), [Validators.min(0), Validators.max(70)]],
+          autotuneMaxTemp: [info.autotuneMaxTemp, [Validators.min(0), Validators.max(100)]],
           autotuneVoltageStep: [Math.min(info.autotuneVoltageStep, 50), [Validators.min(0), Validators.max(50)]],
           autotuneFrequencyStep: [Math.min(info.autotuneFrequencyStep, 50), [Validators.min(0), Validators.max(50)]],
           autotuneBeyondVendor: [info.autotuneBeyondVendor == 1],

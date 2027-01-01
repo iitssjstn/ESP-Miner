@@ -13,7 +13,7 @@
 // well before the hardware safety cutoff ever gets involved.
 #define POLL_RATE_MS 2500
 #define AUTOTUNE_TEMP_LIMIT_C 68.0f
-#define AUTOTUNE_MAX_USER_TEMP_C 70.0f      // user temp ceiling is clamped below power_management's 75C hard overheat shutdown
+#define AUTOTUNE_MAX_USER_TEMP_C 74.0f      // not a comfort limit: power_management stops mining above 75C, so reacting any later is useless
 #define DOMAIN_SHORTFALL_LIMIT 0.50f       // a single hash domain running below 50% of its expected share counts as unstable
 #define ERROR_RATE_LIMIT_PCT 2.0f          // >2% ASIC error rate counts as unstable
 #define PERFORMANCE_MAX_ERROR_PCT 1.75f    // Performance mode climbs past 1% when it yields more valid hashes, but keeps this margin below the 2% instability cutoff
@@ -228,7 +228,7 @@ static bool read_is_unstable(GlobalState * GLOBAL_STATE, float error_avg_pct, fl
 
     if (temp > temp_limit) {
         *out_overtemp = true;
-        *out_very_hot = temp > temp_limit + HOT_OVERSHOOT_C;
+        *out_very_hot = temp > temp_limit + HOT_OVERSHOOT_C || temp >= AUTOTUNE_MAX_USER_TEMP_C;
         *out_reason = "overtemp";
         return true;
     }
