@@ -9,6 +9,7 @@
 #include "global_state.h"
 #include "screen.h"
 #include "nvs_config.h"
+#include "ota_security.h"
 #include "display.h"
 #include "connect.h"
 #include "esp_timer.h"
@@ -19,6 +20,7 @@ typedef enum {
     SCR_ASIC_STATUS,
     SCR_WELCOME,
     SCR_FIRMWARE,
+    SCR_OTA_PIN,
     SCR_CONNECTION,
     SCR_BITAXE_LOGO,
     SCR_OSMU_LOGO,
@@ -54,7 +56,7 @@ static uint8_t osmu_logo_inverted_map[OSMU_LOGO_INVERTED_SIZE];
 static bool inverted_logos_ready;
 
 static lv_obj_t * screens[MAX_SCREENS];
-static int delays_ms[MAX_SCREENS] = {0, 0, 0, 0, 0, 1000, 3000, 3000, 10000, 10000, 10000, 10000};
+static int delays_ms[MAX_SCREENS] = {0, 0, 0, 0, 0, 0, 1000, 3000, 3000, 10000, 10000, 10000, 10000};
 
 static int current_screen_time_ms;
 static int current_screen_delay_ms;
@@ -79,6 +81,9 @@ static lv_obj_t *mining_scriptsig_label;
 
 static lv_obj_t *firmware_update_scr_filename_label;
 static lv_obj_t *firmware_update_scr_status_label;
+
+static lv_obj_t *ota_pin_code_label;
+static lv_obj_t *ota_pin_timeout_label;
 
 static lv_obj_t *connection_wifi_status_label;
 
@@ -367,6 +372,29 @@ static lv_obj_t * create_scr_firmware() {
     firmware_update_scr_filename_label = lv_label_create(scr);
 
     firmware_update_scr_status_label = lv_label_create(scr);
+
+    return scr;
+}
+
+static lv_obj_t * create_scr_ota_pin() {
+    lv_obj_t * scr = create_flex_screen(4);
+    lv_obj_set_flex_align(scr, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *label1 = lv_label_create(scr);
+    lv_label_set_text(label1, "UNLOCK PIN");
+
+    ota_pin_code_label = lv_label_create(scr);
+    lv_obj_set_style_text_font(ota_pin_code_label, &ui_font_DigitalNumbers16, LV_PART_MAIN);
+    lv_obj_set_style_pad_top(ota_pin_code_label, -3, LV_PART_MAIN);
+    lv_obj_set_height(ota_pin_code_label, 16);
+    lv_label_set_text(ota_pin_code_label, "");
+
+    ota_pin_timeout_label = lv_label_create(scr);
+    lv_obj_set_style_pad_top(ota_pin_timeout_label, 1, LV_PART_MAIN);
+    if (!is_large_display()) {
+        lv_obj_set_height(ota_pin_timeout_label, 8);
+    }
+    lv_label_set_text(ota_pin_timeout_label, "");
 
     return scr;
 }
@@ -721,6 +749,8 @@ static void screen_update_cb(lv_timer_t * timer)
         lv_obj_set_style_text_color(notification_label, is_identify_mode ? lv_color_white() : lv_color_black(), LV_PART_MAIN);
     }
 
+    ota_security_check_expiry();
+
     if (module->is_firmware_update) {
         if (strcmp(module->firmware_update_filename, lv_label_get_text(firmware_update_scr_filename_label)) != 0) {
             lv_label_set_text(firmware_update_scr_filename_label, module->firmware_update_filename);
@@ -732,19 +762,37 @@ static void screen_update_cb(lv_timer_t * timer)
         return;
     }
 
-    if (module->asic_status) {
-        lv_label_set_text(asic_status_label, module->asic_status);
-
-        screen_show(SCR_ASIC_STATUS);
-        return;
-    }
-
     if (module->overheat_mode) {
         if (strcmp(module->ip_addr_str, lv_label_get_text(overheat_ip_addr_label)) != 0) {
             lv_label_set_text(overheat_ip_addr_label, module->ip_addr_str);
         }
 
         screen_show(SCR_OVERHEAT);
+        return;
+    }
+
+    char ota_pin[OTA_PIN_BUF_SIZE];
+    uint32_t ota_pin_remaining = 0;
+    if (ota_security_get_active_pin(ota_pin, sizeof(ota_pin), &ota_pin_remaining)) {
+        if (strcmp(ota_pin, lv_label_get_text(ota_pin_code_label)) != 0) {
+            lv_label_set_text(ota_pin_code_label, ota_pin);
+        }
+        memset(ota_pin, 0, sizeof(ota_pin));
+        char timeout_buf[24];
+        snprintf(timeout_buf, sizeof(timeout_buf), "Expires in %" PRIu32 "s", ota_pin_remaining);
+        if (strcmp(timeout_buf, lv_label_get_text(ota_pin_timeout_label)) != 0) {
+            lv_label_set_text(ota_pin_timeout_label, timeout_buf);
+        }
+        screen_show(SCR_OTA_PIN);
+        return;
+    } else if (ota_pin_code_label && lv_label_get_text(ota_pin_code_label)[0] != '\0') {
+        lv_label_set_text(ota_pin_code_label, "");
+    }
+
+    if (module->asic_status) {
+        lv_label_set_text(asic_status_label, module->asic_status);
+
+        screen_show(SCR_ASIC_STATUS);
         return;
     }
 
@@ -841,8 +889,8 @@ static void screen_update_cb(lv_timer_t * timer)
             current_block_height = GLOBAL_STATE->block_height;
         }
 
-        if (strcmp(lv_label_get_text(mining_scriptsig_label), GLOBAL_STATE->scriptsig) != 0) {
-            lv_label_set_text(mining_scriptsig_label, GLOBAL_STATE->scriptsig);
+        if (strncmp(lv_label_get_text(mining_scriptsig_label), GLOBAL_STATE->coinbase.scriptsig, sizeof(GLOBAL_STATE->coinbase.scriptsig)) != 0) {
+            lv_label_set_text_fmt(mining_scriptsig_label, "%.*s", (int)sizeof(GLOBAL_STATE->coinbase.scriptsig) - 1, GLOBAL_STATE->coinbase.scriptsig);
         }
     }
 
@@ -877,9 +925,10 @@ static void screen_update_cb(lv_timer_t * timer)
         current_rssi_value = rssi_value;
     }
 
-    uint32_t shares_accepted = module->shares_accepted;
-    uint32_t shares_rejected = module->shares_rejected;
-    uint32_t work_received = module->work_received;
+    PoolSession *session = POOL_get_active_session(GLOBAL_STATE);
+    uint32_t shares_accepted = session ? (uint32_t)session->shares_accepted : 0;
+    uint32_t shares_rejected = session ? (uint32_t)session->shares_rejected : 0;
+    uint32_t work_received = session ? (uint32_t)session->work_received : 0;
 
     if (current_shares_accepted != shares_accepted 
         || current_shares_rejected != shares_rejected
@@ -917,6 +966,10 @@ static void screen_update_cb(lv_timer_t * timer)
 
 void screen_button_press() 
 {
+    if (!GLOBAL_STATE || !GLOBAL_STATE->SYSTEM_MODULE.is_screen_active) {
+        return;
+    }
+
     if (GLOBAL_STATE->SYSTEM_MODULE.identify_mode_time_ms > 0) {
         GLOBAL_STATE->SYSTEM_MODULE.identify_mode_time_ms = 0;
     } else if (use_stats_background()) {
@@ -960,8 +1013,8 @@ static void uptime_update_cb(lv_timer_t * timer)
 
 esp_err_t screen_start(GlobalState * global_state)
 {
-    GLOBAL_STATE = global_state;
     if (lvgl_port_lock(0)) {
+        GLOBAL_STATE = global_state;
         screen_lines = lv_display_get_vertical_resolution(NULL) / (is_large_display() ? 16 : 8);
 
         SystemModule * SYSTEM_MODULE = &GLOBAL_STATE->SYSTEM_MODULE;
@@ -973,6 +1026,7 @@ esp_err_t screen_start(GlobalState * global_state)
             screens[SCR_ASIC_STATUS] = create_scr_asic_status();
             screens[SCR_WELCOME] = create_scr_welcome(SYSTEM_MODULE->ap_ssid);
             screens[SCR_FIRMWARE] = create_scr_firmware();
+            screens[SCR_OTA_PIN] = create_scr_ota_pin();
             screens[SCR_CONNECTION] = create_scr_connection(SYSTEM_MODULE->ssid, SYSTEM_MODULE->ap_ssid);
             screens[SCR_BITAXE_LOGO] = create_scr_bitaxe_logo(GLOBAL_STATE->DEVICE_CONFIG.family.name, GLOBAL_STATE->DEVICE_CONFIG.board_version);
             screens[SCR_OSMU_LOGO] = create_scr_osmu_logo();

@@ -2,7 +2,6 @@
 #include "utils.h"
 #include "esp_log.h"
 #include <string.h>
-#include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -309,6 +308,27 @@ int sv2_parse_set_new_prev_hash(const uint8_t *payload, uint32_t len,
     return 0;
 }
 
+int sv2_parse_set_extranonce_prefix(const uint8_t *payload, uint32_t len,
+                                    uint32_t *channel_id,
+                                    uint8_t *extranonce_prefix,
+                                    uint8_t *extranonce_prefix_len)
+{
+    // channel_id(4) + extranonce_prefix B0_32 (1 + N) = min 5 bytes
+    if (len < 5) return -1;
+
+    *channel_id = read_u32_le(payload);
+
+    uint8_t prefix_len = payload[4];
+    if (prefix_len > SV2_MAX_EXTRANONCE_SIZE) return -1;
+    if (5 + (uint32_t)prefix_len != len) return -1;
+
+    *extranonce_prefix_len = prefix_len;
+    if (prefix_len > 0) {
+        memcpy(extranonce_prefix, payload + 5, prefix_len);
+    }
+    return 0;
+}
+
 int sv2_parse_set_target(const uint8_t *payload, uint32_t len,
                          uint32_t *channel_id, uint8_t max_target[32])
 {
@@ -408,7 +428,7 @@ int sv2_parse_open_extended_channel_success(const uint8_t *payload, uint32_t len
 
     // extranonce_prefix: B0_32 (1 byte length + data)
     uint8_t prefix_len = payload[pos++];
-    if (prefix_len > 32 || *extranonce_size < 2 || *extranonce_size > 32 || (uint32_t)prefix_len + *extranonce_size > 32) return -1;
+    if (prefix_len > SV2_MAX_EXTRANONCE_SIZE || *extranonce_size < SV2_MIN_EXTRANONCE_SIZE || *extranonce_size > SV2_MAX_EXTRANONCE_SIZE || (uint32_t)prefix_len + *extranonce_size > SV2_MAX_EXTRANONCE_SIZE) return -1;
     if ((uint32_t)pos + prefix_len + 4 != len) return -1;
     *extranonce_prefix_len = prefix_len;
     if (prefix_len > 0) {
@@ -477,6 +497,12 @@ int sv2_parse_new_extended_mining_job(const uint8_t *payload, uint32_t len,
     if ((uint32_t)pos + suffix_len > len) return -1;
     const uint8_t *suffix_data = payload + pos;
 
+    if (prefix_len > MAX_COINBASE_PREFIX_LEN || (prefix_len > 0 && !job_out->coinbase_prefix) ||
+        !miner_job_resize_coinbase_suffix(job_out, suffix_len)) {
+        ESP_LOGE(TAG, "Cannot allocate SV2 coinbase buffers");
+        return -1;
+    }
+
     uint8_t *p_buf = job_out->coinbase_prefix;
     uint8_t *s_buf = job_out->coinbase_suffix;
     memset(job_out, 0, sizeof(miner_job_t));
@@ -493,19 +519,11 @@ int sv2_parse_new_extended_mining_job(const uint8_t *payload, uint32_t len,
         memcpy(job_out->merkle_path[i], merkle_path[i], 32);
     }
 
-    if (prefix_len > MAX_COINBASE_PREFIX_LEN || (prefix_len > 0 && !job_out->coinbase_prefix)) {
-        ESP_LOGE(TAG, "SV2 coinbase prefix length %u exceeds maximum %d", prefix_len, MAX_COINBASE_PREFIX_LEN);
-        return -1;
-    }
     if (prefix_len > 0) {
         memcpy(job_out->coinbase_prefix, prefix_data, prefix_len);
     }
     job_out->coinbase_prefix_len = prefix_len;
 
-    if (suffix_len > MAX_COINBASE_SUFFIX_LEN || (suffix_len > 0 && !job_out->coinbase_suffix)) {
-        ESP_LOGE(TAG, "SV2 coinbase suffix length %u exceeds maximum %d", suffix_len, MAX_COINBASE_SUFFIX_LEN);
-        return -1;
-    }
     if (suffix_len > 0) {
         memcpy(job_out->coinbase_suffix, suffix_data, suffix_len);
     }
@@ -549,5 +567,6 @@ bool sv2_channel_or_group_matches(uint32_t received_channel_id,
                                   uint32_t channel_id,
                                   uint32_t group_channel_id)
 {
-    return received_channel_id == channel_id || (group_channel_id != 0 && received_channel_id == group_channel_id);
+    // Every channel belongs to a group, and group channel ID 0 is a valid group
+    return received_channel_id == channel_id || received_channel_id == group_channel_id;
 }

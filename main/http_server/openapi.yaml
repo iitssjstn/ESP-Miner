@@ -24,6 +24,57 @@ components:
       properties:
         message:
           type: string
+    SecurityPinStatus:
+      type: object
+      required:
+        - pending
+        - pendingRemaining
+        - active
+        - activeRemaining
+        - attemptsLeft
+        - unlocked
+        - unlockRemaining
+        - displayActive
+      properties:
+        pending:
+          type: boolean
+        pendingRemaining:
+          type: integer
+        active:
+          type: boolean
+        activeRemaining:
+          type: integer
+        attemptsLeft:
+          type: integer
+        unlocked:
+          type: boolean
+        unlockRemaining:
+          type: integer
+        displayActive:
+          type: boolean
+    SecurityPinRequestResponse:
+      type: object
+      required:
+        - pending
+        - pendingRemaining
+        - message
+      properties:
+        pending:
+          type: boolean
+        pendingRemaining:
+          type: integer
+        message:
+          type: string
+    SecurityUnlockResponse:
+      type: object
+      required:
+        - message
+        - otaUnlockRemaining
+      properties:
+        message:
+          type: string
+        otaUnlockRemaining:
+          type: integer
     UpdateSettingsResponse:
       type: object
       properties:
@@ -82,6 +133,13 @@ components:
         stratumDecodeCoinbase:
           type: boolean
           description: Enable pool coinbase transaction decoding
+        stratumShareWarning:
+          type: boolean
+          description: Warn on the dashboard when the payout share of the coinbase reward is low. Disable for pools that pay miners directly through many coinbase outputs.
+        stratumInsecure:
+          type: integer
+          readOnly: true
+          description: 1 when the pool uses plain-text Stratum V1 (no TLS) to a host outside the local network
         stratumV2ChannelType:
           type: string
           enum: [standard, extended]
@@ -98,6 +156,17 @@ components:
           description: Pool NVS slot index (0 to 7)
           minimum: 0
           maximum: 7
+    Theme:
+      type: object
+      properties:
+        colorScheme:
+          type: string
+          description: Web interface color scheme
+          example: dark
+        primaryColor:
+          type: string
+          description: Web interface primary color as a hex string
+          example: "#F80421"
     SharesRejectedReason:
       type: object
       required:
@@ -216,11 +285,33 @@ components:
           nullable: true
           description: Partition space usage percentage (0-100)
 
+    FirmwareChecksum:
+      type: object
+      required:
+        - partition
+        - version
+        - size
+        - sha256
+      properties:
+        partition:
+          type: string
+          description: Label of the running partition (e.g., ota_0, ota_1, factory)
+        version:
+          type: string
+          description: Firmware version of the running image
+        size:
+          type: integer
+          description: Size of the running image in bytes
+        sha256:
+          type: string
+          description: Lowercase hex SHA-256 of the running image, comparable to the release esp-miner.bin checksum
+
     SystemInfo:
       type: object
       required:
         - ASICModel
         - apEnabled
+        - asicDifficulty
         - autofanspeed
         - bestDiff
         - bestSessionDiff
@@ -237,6 +328,7 @@ components:
         - fallbackStratumTLS
         - fallbackStratumCert
         - fallbackStratumDecodeCoinbase
+        - fallbackStratumShareWarning
         - fanrpm
         - fan2rpm
         - fanspeed
@@ -278,15 +370,22 @@ components:
         - autotuneFrequencyStep
         - autotuneBeyondVendor
         - autotune
+        - isFirmwareUpdate
+        - firmwareUpdatePercent
+        - firmwareUpdateStatus
         - primaryPoolIndex
         - secondaryPoolIndex
         - useFallbackStratum
         - pools
         - poolConnectionInfo
+        - primaryPoolError
+        - poolBanner
         - poolDifficulty
         - power
         - resetReason
         - responseTime
+        - responseTimeMin
+        - responseTimeMax
         - runningPartition
         - sharesAccepted
         - sharesRejected
@@ -305,6 +404,7 @@ components:
         - stratumTLS
         - stratumCert
         - stratumDecodeCoinbase
+        - stratumShareWarning
         - temp
         - temp2
         - uptimeSeconds
@@ -324,17 +424,44 @@ components:
         - blockFound
         - coinbaseValueTotalSatoshis
         - coinbaseValueUserSatoshis
+        - coinbaseOthersCount
+        - coinbaseOthersValueSatoshis
+        - coinbasePayoutStatus
         - miningPaused
         - statsLimit
+        - authEnabled
+        - authReadRequired
         - partitions
         - useCustomWWW
+        - otaButtonRequired
+        - otaUnlockRemaining
       properties:
+        authEnabled:
+          type: integer
+          enum: [0, 1]
+          description: Whether authentication is enabled on the device (0=no, 1=yes)
+        authReadRequired:
+          type: integer
+          enum: [0, 1]
+          description: Whether read-only endpoints require authentication (0=no, 1=yes)
+        otaButtonRequired:
+          type: integer
+          enum: [0, 1]
+          description: Whether a physical BOOT button press is required for OTA uploads and firmware activation (enabled by default)
+        otaUnlockRemaining:
+          type: integer
+          minimum: 0
+          maximum: 120
+          description: Seconds remaining in the physical button unlock window; zero means locked when protection is enabled
         ASICModel:
           type: string
           description: ASIC model identifier
         apEnabled:
           type: number
           description: Whether AP mode is enabled (0=no, 1=yes)
+        asicDifficulty:
+          type: integer
+          description: Current ASIC hardware difficulty
         autofanspeed:
           type: number
           description: Automatic fan speed control (0=manual, 1=auto)
@@ -349,10 +476,10 @@ components:
           description: Hardware board version
         coreVoltage:
           type: number
-          description: Configured ASIC core voltage
+          description: Configured ASIC core voltage in millivolts
         coreVoltageActual:
           type: number
-          description: Actual measured ASIC core voltage
+          description: Actual measured ASIC core voltage in millivolts
         current:
           type: number
           description: Current draw in milliamps
@@ -383,6 +510,9 @@ components:
         fallbackStratumDecodeCoinbase:
           type: boolean
           description: Enable fallback pool coinbase transaction decoding
+        fallbackStratumShareWarning:
+          type: boolean
+          description: Warn on the dashboard when the payout share of the coinbase reward is low, while mining on the fallback pool
         fallbackStratumProtocol:
           type: string
           enum: [SV1, SV2]
@@ -412,6 +542,12 @@ components:
         responseTime:
           type: number
           description: Pool response time in ms
+        responseTimeMin:
+          type: number
+          description: Minimum pool response time in ms for current tick
+        responseTimeMax:
+          type: number
+          description: Maximum pool response time in ms for current tick
         responseShareBatch:
           type: number
           description: Number of shares acknowledged in the batch that produced responseTime (SV2; 1 = single share, >1 = batched ack)
@@ -489,13 +625,13 @@ components:
           description: Fan speed when auto fan speed is disabled
         maxPower:
           type: integer
-          description: Maxmium power draw of the board in watts
+          description: Maximum power draw of the board in watts
         minFanSpeed:
           type: integer
           description: Minimum fan speed percentage when using auto fan control
         nominalVoltage:
           type: integer
-          description: Nominal board voltage
+          description: Nominal board voltage in volts
         overheat_mode:
           type: number
           description: Overheat protection mode
@@ -525,7 +661,17 @@ components:
           description: User-set frequency step size in MHz for autotune, Performance mode only (0=use built-in vendor/overclock step sizes)
         autotuneBeyondVendor:
           type: integer
-          description: "Performance mode only - allow autotune past the vendor frequency table. With Max Frequency at 0 there is no fixed frequency cap: climbing stops on temperature (Max Temp, or 3C below the overtemp limit), power (Max Power Limit, or the board maximum) and stability. Higher risk of heat, instability and reduced chip lifespan."
+          description: "Performance mode only - allow autotune past the vendor frequency table. With Max Frequency at 0 there is no fixed frequency cap: climbing stops on temperature (Max Temp, or 2C below the overtemp limit), power (Max Power Limit, or the board maximum) and stability. Higher risk of heat, instability and reduced chip lifespan."
+        isFirmwareUpdate:
+          type: integer
+          description: Whether a firmware update is currently in progress (0=no, 1=yes)
+          enum: [0, 1]
+        firmwareUpdatePercent:
+          type: integer
+          description: Firmware update progress percentage (0-100)
+        firmwareUpdateStatus:
+          type: string
+          description: Firmware update status message
         useCustomWWW:
           type: integer
           description: Whether to serve files from the SPIFFS www partition instead of the embedded Web UI (0=embedded, 1=custom/SPIFFS)
@@ -544,6 +690,12 @@ components:
         poolConnectionInfo:
           type: string
           description: Current pool address family
+        primaryPoolError:
+          type: string
+          description: Last error encountered by primary pool causing failover
+        poolBanner:
+          type: string
+          description: Banner or message provided by the active pool
         poolDifficulty:
           type: number
           description: Current pool difficulty
@@ -556,6 +708,9 @@ components:
         hardware_fault:
           type: string
           description: Hardware/Peripheral fault reason, if any
+        mining_fault:
+          type: string
+          description: Mining fault reason, if any
         resetReason:
           type: string
           description: Reason for the last system reset
@@ -632,6 +787,9 @@ components:
         stratumDecodeCoinbase:
           type: boolean
           description: Enable primary pool coinbase transaction decoding
+        stratumShareWarning:
+          type: boolean
+          description: Warn on the dashboard when the payout share of the coinbase reward is low, while mining on the primary pool
         temp:
           type: number
           description: Average chip temperature
@@ -652,7 +810,7 @@ components:
           description: AxeOS version
         voltage:
           type: number
-          description: Input voltage
+          description: Input voltage in millivolts
         vrTemp:
           type: number
           description: Voltage regulator temperature
@@ -704,12 +862,29 @@ components:
               address:
                 type: string
                 description: Output address
+              isUserOutput:
+                type: integer
+                description: Whether this output belongs to the user (0=no, 1=yes)
         coinbaseValueTotalSatoshis:
           type: integer
           description: Total value of coinbase transaction in satoshis
         coinbaseValueUserSatoshis:
           type: integer
           description: User's portion of coinbase value in satoshis
+        coinbaseOthersCount:
+          type: integer
+          description: Number of payout outputs that did not fit in coinbaseOutputs
+        coinbaseOthersValueSatoshis:
+          type: integer
+          description: Summed value in satoshis of the outputs counted in coinbaseOthersCount
+        coinbasePayoutStatus:
+          type: string
+          description: Verification status of user payout address against coinbase transaction
+          enum:
+            - verified
+            - not_found
+            - not_applicable
+            - unknown
         hashrateMonitor:
           type: object
           required:
@@ -785,7 +960,7 @@ components:
               description: Exponentially averaged ASIC power over approximately one minute in watts
             errorRatePct:
               type: number
-              description: Current ASIC error rate in percent
+              description: ASIC error rate in percent, averaged over ~20 seconds
             efficiencyGhsW:
               type: number
               description: One-minute hashrate divided by averaged power in Gh/s per watt
@@ -890,6 +1065,7 @@ components:
             description: Statistics data values(s)
             items:
               type: number
+              nullable: true
 
     SystemScoreboardEntry:
       type: object
@@ -1063,8 +1239,8 @@ components:
             - 450
         rotation:
           type: integer
-          description: Whether to rotate the screen orientation (0, 90, 180, 270 degrees)
-          enum: [0, 1]
+          description: Screen rotation setting in degrees (0, 90, 180, 270)
+          enum: [0, 90, 180, 270]
           examples:
             - 0
         overheat_mode:
@@ -1126,7 +1302,7 @@ components:
             - 0
         autotuneBeyondVendor:
           type: integer
-          description: "Performance mode only - allow autotune past the vendor frequency table. With Max Frequency at 0 there is no fixed frequency cap: climbing stops on temperature (Max Temp, or 3C below the overtemp limit), power (Max Power Limit, or the board maximum) and stability. Higher risk of heat, instability and reduced chip lifespan."
+          description: "Performance mode only - allow autotune past the vendor frequency table. With Max Frequency at 0 there is no fixed frequency cap: climbing stops on temperature (Max Temp, or 2C below the overtemp limit), power (Max Power Limit, or the board maximum) and stability. Higher risk of heat, instability and reduced chip lifespan."
           enum: [0,1]
           examples:
             - 0
@@ -1136,6 +1312,12 @@ components:
           enum: [0, 1]
           examples:
             - 0
+        otaButtonRequired:
+          type: integer
+          enum: [0, 1]
+          description: Require a physical BOOT button press for OTA uploads and firmware activation. Disabling requires an active button unlock window; enabling locks immediately.
+          examples:
+            - 1
         invertscreen:
           type: integer
           description: Whether to invert screen colors (0=normal, 1=inverted)
@@ -1181,6 +1363,17 @@ components:
           minimum: 0
           examples:
             - 120
+        axeosPassword:
+          type: string
+          description: Set AxeOS administration password (empty to disable authentication)
+          maxLength: 64
+          examples:
+            - "my-secure-password"
+        authReadRequired:
+          type: boolean
+          description: Require authentication for read-only endpoints (GET requests and WebSockets)
+          examples:
+            - false
       additionalProperties: true
 
   responses:
@@ -1291,7 +1484,7 @@ paths:
             type: array
             items:
               type: string
-            example: [hashrate,hashrate_1m,hashrate_10m,hashrate_1h,asicTemp,vrTemp,asicVoltage,voltage,power,current,fanSpeed,fanRpm,fan2Rpm,wifiRssi,freeHeap,responseTime]
+            example: [hashrate,hashrate_1m,hashrate_10m,hashrate_1h,asicTemp,vrTemp,asicVoltage,voltage,power,current,fanSpeed,fanRpm,fan2Rpm,wifiRssi,freeHeap,responseTimeMin,responseTimeMax]
           description: List of labels for which data should be retrieved
       tags:
         - system
@@ -1392,6 +1585,97 @@ paths:
           description: Invalid partition label
         '401':
           description: Unauthorized - Client not in allowed network range
+        '403':
+          description: OTA is locked; briefly press the BOOT button to unlock for 120 seconds
+        '500':
+          description: Internal server error
+
+  /api/security/pin:
+    get:
+      summary: Get cold-boot recovery PIN and physical unlock status
+      description: Returns whether a cold-boot recovery PIN request is pending or active, whether physical unlock is active, and whether a display is available (never returns the PIN itself; exempt from HTTP Basic Auth unless authReadRequired is enabled)
+      operationId: getSecurityPinStatus
+      tags:
+        - security
+      responses:
+        '200':
+          description: Current recovery PIN and physical unlock status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecurityPinStatus'
+        '401':
+          description: Unauthorized - Client not in allowed network range
+    post:
+      summary: Request a cold-boot recovery PIN
+      description: Sets a pending flag in NVS (auto-cleared after 120 seconds) so the next cold boot (ESP_RST_POWERON) displays a random 6-digit recovery PIN on the screen (exempt from HTTP Basic Auth unless authReadRequired is enabled)
+      operationId: requestSecurityPin
+      tags:
+        - security
+      responses:
+        '200':
+          description: Recovery PIN request recorded (or already pending)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecurityPinRequestResponse'
+        '401':
+          description: Unauthorized - Client not in allowed network range
+        '409':
+          description: No active display, device already physically unlocked, or recovery PIN already active
+
+  /api/security/unlock:
+    post:
+      summary: Unlock physical presence using the active recovery PIN
+      description: Verifies the 6-digit recovery PIN shown on the device screen after a cold boot and opens the 120-second physical unlock window for OTA updates and password recovery (exempt from HTTP Basic Auth unless authReadRequired is enabled)
+      operationId: unlockWithSecurityPin
+      tags:
+        - security
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - pin
+              properties:
+                pin:
+                  type: string
+                  pattern: '^[0-9]{6}$'
+                  description: 6-digit recovery PIN displayed on the device screen
+      responses:
+        '200':
+          description: Physical unlock window opened
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecurityUnlockResponse'
+        '400':
+          description: Invalid PIN format or JSON payload
+        '401':
+          description: Unauthorized - Client not in allowed network range
+        '403':
+          description: Invalid PIN or attempts exhausted
+        '409':
+          description: No active recovery PIN
+
+  /api/system/firmware/checksum:
+    get:
+      summary: Get running firmware checksum
+      description: Returns the SHA-256 of the running firmware image, matching sha256sum of the flashed esp-miner.bin
+      operationId: getFirmwareChecksum
+      tags:
+        - system
+      responses:
+        '200':
+          description: Successful operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirmwareChecksum'
+        '401':
+          description: Unauthorized - Client not in allowed network range
         '500':
           description: Internal server error
 
@@ -1485,6 +1769,71 @@ paths:
           description: Invalid settings provided
         '401':
           description: Unauthorized - Client not in allowed network range
+        '403':
+          description: OTA protection cannot be disabled without a physical button unlock
+        '500':
+          description: Internal server error
+
+  /api/system/pools/{index}:
+    parameters:
+      - name: index
+        in: path
+        required: true
+        description: Pool NVS slot index (0 to 7)
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 7
+    put:
+      summary: Update a pool slot
+      description: >-
+        Writes the pool configuration for a single slot. `stratumURL`,
+        `stratumPort` and `stratumUser` are required; omitted optional fields
+        are reset to their defaults, so send the full pool object. Send
+        `*****` as `stratumPassword` to keep the stored password. The `id`
+        property is ignored here because the slot comes from the path. The
+        stratum connection is restarted when the stored configuration changes.
+      operationId: updateSystemPool
+      tags:
+        - system
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Pool'
+      responses:
+        '200':
+          description: Pool updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericResponse'
+        '400':
+          description: Invalid pool index, request length, JSON or pool configuration
+        '401':
+          description: Unauthorized - Client not in allowed network range
+        '500':
+          description: Internal server error
+    delete:
+      summary: Clear a pool slot
+      description: >-
+        Clears the pool configuration stored in a slot. Slots 0 and 1 cannot
+        be cleared.
+      operationId: deleteSystemPool
+      tags:
+        - system
+      responses:
+        '200':
+          description: Pool cleared successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericResponse'
+        '400':
+          description: Invalid pool index, or slot 0 or 1 was requested
+        '401':
+          description: Unauthorized - Client not in allowed network range
         '500':
           description: Internal server error
 
@@ -1513,6 +1862,8 @@ paths:
           description: Invalid firmware file
         '401':
           description: Unauthorized - Client not in allowed network range
+        '403':
+          description: OTA is locked; briefly press the BOOT button to unlock for 120 seconds
         '500':
           description: Internal server error
 
@@ -1541,5 +1892,58 @@ paths:
           description: Invalid web interface file
         '401':
           description: Unauthorized - Client not in allowed network range
+        '403':
+          description: OTA is locked; briefly press the BOOT button to unlock for 120 seconds
         '500':
           description: Internal server error
+
+  /api/theme:
+    get:
+      summary: Get web interface theme
+      description: Returns the color scheme and primary color stored for the web interface
+      operationId: getTheme
+      tags:
+        - system
+      responses:
+        '200':
+          description: Current theme
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Theme'
+        '401':
+          description: Unauthorized - Client not in allowed network range
+        '500':
+          description: Internal server error
+    post:
+      summary: Update web interface theme
+      description: >-
+        Stores the color scheme and/or primary color. Properties that are
+        missing or not strings are left unchanged. The values are stored as
+        sent, without further validation.
+      operationId: updateTheme
+      tags:
+        - system
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Theme'
+      responses:
+        '200':
+          description: Theme stored
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+        '400':
+          description: Invalid JSON
+        '401':
+          description: Unauthorized - Client not in allowed network range
+        '500':
+          description: Failed to read the request

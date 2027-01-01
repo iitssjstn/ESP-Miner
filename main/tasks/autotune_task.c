@@ -29,7 +29,8 @@
 #define RESCUE_COOLDOWN_CHECKS 72             // ~180s hold after a rescue before the next climb/shave - a rescue means the lower voltage genuinely failed, not noise, so prove real stability before retesting that same edge
 #define RETREAT_COOLDOWN_CHECKS 12            // ~30s cooldown between frequency retreats - lets each step actually prove itself instead of cascading down every poll
 #define OVERTEMP_COOLDOWN_CHECKS 48           // ~120s cooldown after an overtemp-triggered reduction - thermal mass takes longer to actually settle than a voltage/power reading does
-#define UNSTABLE_CONFIRM_CHECKS 8             // require 8 consecutive unstable readings (~20s) before reacting - filters a single noisy blip
+#define UNSTABLE_CONFIRM_CHECKS 4             // ~10s on top of the averaged error rate before reacting
+#define CEILING_RETEST_CHECKS 8640            // ~6h: a learned frequency ceiling expires, conditions (ambient temperature) change
 #define MAX_CONSECUTIVE_RESCUES 3
 
 #define VENDOR_VOLTAGE_STEP_MV 25
@@ -39,7 +40,13 @@
 #define VENDOR_FREQUENCY_STEP_MHZ 10.0f
 #define OVERCLOCK_FREQUENCY_STEP_MHZ 5.0f
 #define BEYOND_VENDOR_NO_FREQUENCY_CAP 65535.0f // beyond-vendor with Max Frequency 0: no fixed cap, temp/power/stability decide
-#define BEYOND_VENDOR_TEMP_MARGIN_C 3.0f        // beyond-vendor without a user Max Temp: stop climbing this far below the overtemp limit
+#define USER_TEMP_MARGIN_C 1.0f                 // stop climbing this far below the user's Max Temp, so it settles instead of bouncing off the limit
+#define HOT_OVERSHOOT_C 2.0f                    // further above the temp limit than this: reduce every ~30s instead of every ~120s
+#define VR_TEMP_CEILING_C 94.0f                 // stop climbing; power_management shuts down hard at 105C
+#define VR_TEMP_LIMIT_C 99.0f                   // actively reduce
+#define INPUT_VOLTAGE_MARGIN 0.95f              // supply sagging below 95% of nominal: no further climbing
+#define SAFETY_FREQUENCY_STEP 0.025f            // safety reductions drop at least 2.5% frequency, a 5MHz step barely cools
+#define BEYOND_VENDOR_TEMP_MARGIN_C 2.0f        // beyond-vendor without a user Max Temp: stop climbing this far below the overtemp limit
 #define UNSTABLE_FLOOR_RELEASE_MHZ 25.0f        // the learned voltage floor only lapses after a real frequency drop, not a small ease
 #define MAX_CUSTOM_VOLTAGE_STEP_MV 50       // a typo in the custom step must not turn into a huge voltage jump
 #define MAX_CUSTOM_FREQUENCY_STEP_MHZ 50.0f
@@ -49,6 +56,8 @@
 // has caught up ~95% of the step, so Eco efficiency comparisons aren't skewed by lag.
 #define POWER_AVERAGE_ALPHA ((float) POLL_RATE_MS / 20000.0f)
 #define ERROR_AVERAGE_ALPHA ((float) POLL_RATE_MS / 20000.0f) // ~20s time constant: decisions use a smoothed error rate, not one noisy reading
+#define ERROR_SAMPLE_MAX_PCT 10.0f // one extreme sample must not dominate the average
+#define CLEAN_ERROR_PCT 0.5f // below this a climb cannot have lost valid hashrate, no need to wait for the full evaluation
 #define VALID_EVAL_CHECKS 24 // ~60s after a climb (or boost) before judging whether it raised the valid hashrate
 
 static const char * TAG = "autotune";
@@ -104,6 +113,17 @@ static uint16_t voltage_step(const AsicConfig * asic, uint16_t current_voltage, 
     }
     return (overclock_enabled && current_voltage >= voltage_table_max(asic))
            ? OVERCLOCK_VOLTAGE_STEP_MV : VENDOR_VOLTAGE_STEP_MV;
+}
+
+// Performance mode raises and shaves in fine steps, so it doesn't spend more
+// heat and power than the frequency needs. A custom step still wins.
+static uint16_t fine_voltage_step(const AsicConfig * asic, uint16_t current_voltage, bool overclock_enabled, bool performance_mode)
+{
+    uint16_t step = voltage_step(asic, current_voltage, overclock_enabled, performance_mode);
+    if (performance_mode && nvs_config_get_u16(NVS_CONFIG_AUTOTUNE_VOLTAGE_STEP) == 0 && step > OVERCLOCK_VOLTAGE_STEP_MV) {
+        return OVERCLOCK_VOLTAGE_STEP_MV;
+    }
+    return step;
 }
 
 // Effective ceilings: a user-set value (>0) wins, otherwise fall back to the
@@ -183,15 +203,15 @@ static int16_t step_delta_mhz(float new_frequency, float old_frequency)
     return (int16_t) lroundf(new_frequency - old_frequency);
 }
 
-static bool read_is_unstable(GlobalState * GLOBAL_STATE, float * out_temp, bool * out_overtemp,
-                             const char ** out_reason)
+static bool read_is_unstable(GlobalState * GLOBAL_STATE, float error_avg_pct, float * out_temp, bool * out_overtemp,
+                             bool * out_very_hot, const char ** out_reason)
 {
     PowerManagementModule * pm = &GLOBAL_STATE->POWER_MANAGEMENT_MODULE;
-    SystemModule * sys = &GLOBAL_STATE->SYSTEM_MODULE;
 
     float temp = pm->chip_temp_avg > pm->chip_temp2_avg ? pm->chip_temp_avg : pm->chip_temp2_avg;
     *out_temp = temp;
     *out_overtemp = false;
+    *out_very_hot = false;
     *out_reason = "stable";
 
     // In Performance mode, the user's own temp ceiling (if set) IS the real
@@ -208,7 +228,14 @@ static bool read_is_unstable(GlobalState * GLOBAL_STATE, float * out_temp, bool 
 
     if (temp > temp_limit) {
         *out_overtemp = true;
+        *out_very_hot = temp > temp_limit + HOT_OVERSHOOT_C;
         *out_reason = "overtemp";
+        return true;
+    }
+    if (pm->vr_temp > VR_TEMP_LIMIT_C) {
+        *out_overtemp = true;
+        *out_very_hot = true;
+        *out_reason = "vr_temp";
         return true;
     }
 
@@ -219,7 +246,9 @@ static bool read_is_unstable(GlobalState * GLOBAL_STATE, float * out_temp, bool 
     // real instability, and the per-domain check below still catches a fully
     // dead domain that error rate alone wouldn't (no errors from a domain
     // producing nothing).
-    if (sys->error_percentage > ERROR_RATE_LIMIT_PCT) {
+    // Averaged on purpose: a one-second sample only holds a handful of error
+    // counts, so at a true 1.5% roughly one in four samples reads above 2%.
+    if (error_avg_pct > ERROR_RATE_LIMIT_PCT) {
         *out_reason = "error_rate";
         return true;
     }
@@ -294,6 +323,9 @@ void autotune_task(void *pvParameters)
     float eval_from_mhz = 0.0f;
     int eval_wait = 0;
 
+    float last_ceiling_mhz = 0.0f;
+    int ceiling_age = 0;
+
     ESP_LOGI(TAG, "Starting (voltage floor %umV, frequency floor %g MHz)", vendor_min_mv, floor_freq_mhz);
 
     TickType_t taskWakeTime = xTaskGetTickCount();
@@ -326,7 +358,6 @@ void autotune_task(void *pvParameters)
         if (!GLOBAL_STATE->ASIC_initalized || GLOBAL_STATE->SELF_TEST_MODULE.is_active) {
             at->power_1m_w = 0.0f;
             at->performance_hold_remaining = 0;
-            at->unstable_ceiling_mhz = 0.0f;
             error_avg_pct = -1.0f;
             eval_from_mhz = 0.0f;
             continue;
@@ -378,22 +409,48 @@ void autotune_task(void *pvParameters)
         }
         bool over_power_limit = max_power_limit > 0.0f && current_power > max_power_limit;
 
+        float error_sample = GLOBAL_STATE->SYSTEM_MODULE.error_percentage;
+        if (error_sample > ERROR_SAMPLE_MAX_PCT) {
+            error_sample = ERROR_SAMPLE_MAX_PCT;
+        }
+        if (error_avg_pct < 0.0f) {
+            error_avg_pct = error_sample;
+        } else {
+            error_avg_pct += (error_sample - error_avg_pct) * ERROR_AVERAGE_ALPHA;
+        }
+
+        if (at->unstable_ceiling_mhz != last_ceiling_mhz) {
+            last_ceiling_mhz = at->unstable_ceiling_mhz;
+            ceiling_age = 0;
+        } else if (last_ceiling_mhz > 0.0f && ++ceiling_age >= CEILING_RETEST_CHECKS) {
+            ESP_LOGI(TAG, "Learned ceiling of %g MHz expired - allowing one retest", last_ceiling_mhz);
+            at->unstable_ceiling_mhz = 0.0f;
+        }
+
         float temp = 0.0f;
         bool overtemp = false;
+        bool very_hot = false;
         const char * instability_reason = "stable";
-        bool unstable = read_is_unstable(GLOBAL_STATE, &temp, &overtemp, &instability_reason);
+        bool unstable = read_is_unstable(GLOBAL_STATE, error_avg_pct, &temp, &overtemp, &very_hot, &instability_reason);
 
         // Temperature at which climbing stops (Performance mode). Beyond-vendor
         // without a user Max Temp still gets one, just below the overtemp limit,
         // so climbing settles instead of bouncing off overtemp.
         float max_temp_c = user_max_temp_c();
-        if (beyond_vendor && max_temp_c <= 0.0f) {
+        if (max_temp_c > 0.0f) {
+            max_temp_c -= USER_TEMP_MARGIN_C;
+        } else if (beyond_vendor) {
             max_temp_c = AUTOTUNE_TEMP_LIMIT_C - BEYOND_VENDOR_TEMP_MARGIN_C;
         }
-        bool temp_ceiling_reached = performance_mode && max_temp_c > 0.0f && temp >= max_temp_c;
+        PowerManagementModule * pm = &GLOBAL_STATE->POWER_MANAGEMENT_MODULE;
+        float min_input_mv = GLOBAL_STATE->DEVICE_CONFIG.family.nominal_voltage * 1000.0f * INPUT_VOLTAGE_MARGIN;
+        bool vr_ceiling_reached = pm->vr_temp >= VR_TEMP_CEILING_C;
+        bool input_sagging = pm->voltage > 0.0f && pm->voltage < min_input_mv;
+        bool temp_ceiling_reached = (performance_mode && max_temp_c > 0.0f && temp >= max_temp_c)
+                                    || vr_ceiling_reached || input_sagging;
         // Past the vendor table the only limits are reactive, so they need live readings.
         bool sensors_valid = temp > 0.0f && current_power > 0.0f;
-        if (over_power_limit || overtemp || unstable) {
+        if (over_power_limit || overtemp) {
             // A safety event invalidates the previous Performance target. After
             // recovery, require a fresh stable climb before starting another hold.
             at->performance_hold_remaining = 0;
@@ -408,16 +465,11 @@ void autotune_task(void *pvParameters)
         float efficiency = (at->power_1m_w > 0.0f) ? GLOBAL_STATE->SYSTEM_MODULE.hashrate_1m / at->power_1m_w : 0.0f;
         at->temperature_c = temp;
         at->power_w = current_power;
-        at->error_rate_pct = GLOBAL_STATE->SYSTEM_MODULE.error_percentage;
-        if (error_avg_pct < 0.0f) {
-            error_avg_pct = at->error_rate_pct;
-        } else {
-            error_avg_pct += (at->error_rate_pct - error_avg_pct) * ERROR_AVERAGE_ALPHA;
-        }
+        at->error_rate_pct = error_avg_pct;
         at->efficiency_ghs_w = efficiency;
 
         if (overtemp) {
-            at->reason = "overtemp";
+            at->reason = instability_reason;
         } else if (over_power_limit) {
             at->reason = "power_limit";
         } else if (unstable) {
@@ -440,13 +492,17 @@ void autotune_task(void *pvParameters)
             at->stable_checks = 0;
             at->unstable_checks = 0;
             eval_from_mhz = 0.0f; // readings during a safety event can't judge the last climb
-            int cooldown = overtemp ? OVERTEMP_COOLDOWN_CHECKS : RETREAT_COOLDOWN_CHECKS;
+            int cooldown = (overtemp && !very_hot) ? OVERTEMP_COOLDOWN_CHECKS : RETREAT_COOLDOWN_CHECKS;
+            uint16_t safety_step_mv = voltage_step(asic, core_voltage, overclock_enabled, performance_mode);
+            // Going back to a voltage that already failed only trades heat for errors
+            // (and a rescue that brings the heat back): lower the frequency instead.
+            bool voltage_known_bad = unstable_floor_mv > 0 && core_voltage <= unstable_floor_mv + safety_step_mv
+                                     && core_frequency > floor_freq_mhz;
 
             if (safety_backoff > 0) {
                 at->state = AUTOTUNE_STATE_HELD;
-            } else if (core_voltage > vendor_min_mv) {
-                uint16_t step = voltage_step(asic, core_voltage, overclock_enabled, performance_mode);
-                uint16_t new_voltage = (core_voltage > vendor_min_mv + step) ? core_voltage - step : vendor_min_mv;
+            } else if (core_voltage > vendor_min_mv && !voltage_known_bad) {
+                uint16_t new_voltage = (core_voltage > vendor_min_mv + safety_step_mv) ? core_voltage - safety_step_mv : vendor_min_mv;
 
                 if (overtemp) {
                     ESP_LOGI(TAG, "Overtemp (%.1fC) - reducing voltage %umV -> %umV, cooling down for %ds",
@@ -466,16 +522,20 @@ void autotune_task(void *pvParameters)
                 mark_action_time(at);
                 last_action_was_shave = false;
             } else if (core_frequency > floor_freq_mhz) {
-                float new_frequency = core_frequency - frequency_step(asic, core_frequency, overclock_enabled, performance_mode);
+                float step = frequency_step(asic, core_frequency, overclock_enabled, performance_mode);
+                if (step < core_frequency * SAFETY_FREQUENCY_STEP) {
+                    step = roundf(core_frequency * SAFETY_FREQUENCY_STEP);
+                }
+                float new_frequency = core_frequency - step;
                 if (new_frequency < floor_freq_mhz) {
                     new_frequency = floor_freq_mhz;
                 }
 
                 if (overtemp) {
-                    ESP_LOGI(TAG, "Overtemp (%.1fC) at voltage floor - reducing frequency %g -> %g MHz, cooling down for %ds",
-                             temp, core_frequency, new_frequency, cooldown * POLL_RATE_MS / 1000);
+                    ESP_LOGI(TAG, "Overtemp (%.1fC, %s) - reducing frequency %g -> %g MHz, cooling down for %ds",
+                             temp, instability_reason, core_frequency, new_frequency, cooldown * POLL_RATE_MS / 1000);
                 } else {
-                    ESP_LOGI(TAG, "Over power limit (%.1fW > %.1fW) at voltage floor - reducing frequency %g -> %g MHz",
+                    ESP_LOGI(TAG, "Over power limit (%.1fW > %.1fW) - reducing frequency %g -> %g MHz",
                              current_power, max_power_limit, core_frequency, new_frequency);
                 }
                 nvs_config_set_float(NVS_CONFIG_ASIC_FREQUENCY, new_frequency);
@@ -500,7 +560,10 @@ void autotune_task(void *pvParameters)
         } else if (unstable) {
             at->stable_checks = 0;
             at->unstable_checks++;
-            eval_from_mhz = 0.0f; // the instability path takes over judging this frequency
+            if (at->unstable_checks >= UNSTABLE_CONFIRM_CHECKS) {
+                at->performance_hold_remaining = 0;
+                eval_from_mhz = 0.0f; // the instability path takes over judging this frequency
+            }
 
             if (at->unstable_checks < UNSTABLE_CONFIRM_CHECKS) {
                 // Single noisy reading - wait for it to repeat before reacting.
@@ -579,6 +642,12 @@ void autotune_task(void *pvParameters)
                 }
             }
         } else {
+            if (at->unstable_checks > 0) {
+                // Decay instead of a hard reset - a setting that flaps between unstable
+                // and stable readings should still accumulate toward the confirmation
+                // threshold instead of resetting to 0 on every single good reading.
+                at->unstable_checks--;
+            }
             if (performance_mode && at->performance_hold_remaining > 0) {
                 at->stable_checks = 0;
                 at->state = AUTOTUNE_STATE_HOLDING;
@@ -586,12 +655,6 @@ void autotune_task(void *pvParameters)
                 continue;
             }
 
-            if (at->unstable_checks > 0) {
-                // Decay instead of a hard reset - a setting that flaps between unstable
-                // and stable readings should still accumulate toward the confirmation
-                // threshold instead of resetting to 0 on every single good reading.
-                at->unstable_checks--;
-            }
             rescue_limit_warned = false;
             at->stable_checks++;
             at->state = AUTOTUNE_STATE_STABLE;
@@ -601,7 +664,7 @@ void autotune_task(void *pvParameters)
             } else if (at->stable_checks >= (performance_mode
                                              ? PERFORMANCE_STABLE_CHECKS_BEFORE_ACTION
                                              : STABLE_CHECKS_BEFORE_ACTION)) {
-                if (performance_mode && eval_from_mhz > 0.0f && eval_wait > 0) {
+                if (performance_mode && eval_from_mhz > 0.0f && eval_wait > 0 && error_avg_pct >= CLEAN_ERROR_PCT) {
                     // The averaged error rate hasn't caught up with the last step yet -
                     // check again next poll instead of judging it on stale numbers.
                     continue;
@@ -646,7 +709,7 @@ void autotune_task(void *pvParameters)
                 // A rising error rate stops climbing, except in Performance mode when no
                 // more voltage is available: then each step is judged on valid hashrate
                 // instead, so it only goes as far as it actually yields more good hashes.
-                bool climbing_allowed = (performance_mode ? !temp_ceiling_reached : !at->eco_peak_found) && !power_ceiling_near
+                bool climbing_allowed = !temp_ceiling_reached && (performance_mode || !at->eco_peak_found) && !power_ceiling_near
                                         && !(error_rate_near_limit && (!performance_mode || can_boost))
                                         && !(performance_mode && error_avg_pct >= PERFORMANCE_MAX_ERROR_PCT)
                                         && !valid_regressed && !at_unstable_ceiling && !beyond_blocked;
@@ -708,7 +771,7 @@ void autotune_task(void *pvParameters)
                     // default voltage runs out. In Eco mode this only happens right after a
                     // shave, i.e. it undoes a shave that went one step too far. The current
                     // voltage becomes the floor so shaving never walks back into it.
-                    uint16_t step = voltage_step(asic, core_voltage, overclock_enabled, performance_mode);
+                    uint16_t step = fine_voltage_step(asic, core_voltage, overclock_enabled, performance_mode);
                     uint16_t new_voltage = core_voltage + step;
                     if (new_voltage > max_voltage) {
                         new_voltage = max_voltage;
@@ -777,7 +840,7 @@ void autotune_task(void *pvParameters)
                     // the error rate is already rising (less voltage would only make
                     // that worse) or the next step would reach a voltage that has
                     // already failed at this frequency.
-                    uint16_t step = voltage_step(asic, core_voltage, overclock_enabled, performance_mode);
+                    uint16_t step = fine_voltage_step(asic, core_voltage, overclock_enabled, performance_mode);
                     uint16_t new_voltage = (core_voltage > vendor_min_mv + step) ? core_voltage - step : vendor_min_mv;
                     bool hits_unstable_floor = unstable_floor_mv > 0 && new_voltage <= unstable_floor_mv;
 

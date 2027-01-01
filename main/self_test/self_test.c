@@ -15,6 +15,7 @@
 #include "nvs_config.h"
 #include "global_state.h"
 #include "asic.h"
+#include "asic_common.h"
 #include "asic_reset.h"
 #include "device_config.h"
 #include "PID.h"
@@ -47,9 +48,6 @@
 #define INPUT_VOLTAGE_MARGIN 0.10f // +/- 10%
 
 #define MULTIPHASE_BUCK_MIN_CURRENT_A 1.0f
-
-// Test Difficulty
-#define DIFFICULTY 16
 
 static const char * TAG = "self_test";
 
@@ -232,6 +230,8 @@ static void self_test_start_nonce_measurement(GlobalState * GLOBAL_STATE)
     measurement->accepted_count = 0;
     measurement->rejected_count = 0;
     measurement->hashes = 0.0;
+    uint8_t power = GLOBAL_STATE->SYSTEM_MODULE.current_difficulty_power;
+    diff_to_target((double)(1U << power), measurement->target);
     measurement->is_active = true;
     pthread_mutex_unlock(&measurement->lock);
 }
@@ -272,16 +272,16 @@ static float self_test_get_nonce_hashrate(GlobalState * GLOBAL_STATE, uint64_t e
     return (float)(hashes / seconds / 1000000000.0);
 }
 
-void self_test_record_nonce(GlobalState * GLOBAL_STATE, double nonce_diff)
+void self_test_record_nonce(GlobalState * GLOBAL_STATE, const uint8_t hash[32])
 {
     SelfTestNonceMeasurement * measurement = &GLOBAL_STATE->SELF_TEST_MODULE.nonce_measurement;
-    double ticket_diff = GLOBAL_STATE->DEVICE_CONFIG.family.asic.difficulty;
 
     pthread_mutex_lock(&measurement->lock);
     if (measurement->is_active) {
-        if (nonce_diff >= ticket_diff) {
+        uint8_t power = GLOBAL_STATE->SYSTEM_MODULE.current_difficulty_power;
+        if (uint256_lte(hash, measurement->target)) {
             measurement->accepted_count++;
-            measurement->hashes += ticket_diff * NONCE_SPACE;
+            measurement->hashes += (double)(1ULL << power) * NONCE_SPACE;
         } else {
             measurement->rejected_count++;
         }
@@ -308,7 +308,6 @@ esp_err_t self_test_init(GlobalState * GLOBAL_STATE)
         GLOBAL_STATE->SELF_TEST_MODULE.is_active = true;
         GLOBAL_STATE->SELF_TEST_MODULE.is_factory = isFactoryTest;
         pthread_mutex_init(&GLOBAL_STATE->SELF_TEST_MODULE.nonce_measurement.lock, NULL);
-        GLOBAL_STATE->DEVICE_CONFIG.family.asic.difficulty = DIFFICULTY;
         GLOBAL_STATE->SYSTEM_MODULE.is_connected = true;
 
     // No need to set version_mask, it uses default mask which is fine
@@ -531,7 +530,7 @@ void self_test_task(void * pvParameters)
     STRATUM_V1_parse(&msg, difficulty_json, NULL);
     if (msg.method == MINING_SET_DIFFICULTY) {
         mock_diff = msg.new_difficulty;
-        GLOBAL_STATE->SYSTEM_MODULE.pool_difficulty = mock_diff;
+        POOL_set_difficulty(GLOBAL_STATE, 0, (double)mock_diff);
         ESP_LOGI(TAG, "Self-test: Applied mock difficulty %lu", (unsigned long)mock_diff);
     }
 
@@ -554,7 +553,7 @@ void self_test_task(void * pvParameters)
     if (msg.method == MINING_NOTIFY) {
         ESP_LOGI(TAG, "Activating mock work for self-test");
         job->pool_id = 0;
-        job->pool_diff = mock_diff;
+        diff_to_target(mock_diff, job->pool_target);
         job->version_mask = mock_version_mask;
         job->extranonce1_len = (uint8_t)e1_len;
         if (e1_len > 0) {
@@ -618,6 +617,10 @@ void self_test_task(void * pvParameters)
         tests_done(GLOBAL_STATE, false);
     }
     self_test_domain_averages_prime(GLOBAL_STATE, &domain_averages);
+
+    uint8_t self_test_diff_power = calculate_effective_asic_difficulty(expected_hashrate);
+    self_test_diff_power = (self_test_diff_power > 3) ? (self_test_diff_power - 3) : 0; // Targets 8 shares/sec
+    ASIC_set_difficulty(GLOBAL_STATE, self_test_diff_power);
 
     self_test_start_nonce_measurement(GLOBAL_STATE);
     ESP_LOGI(TAG, "Starting 30s hashrate monitoring loop, target temp %.1f°C", target_temp);
