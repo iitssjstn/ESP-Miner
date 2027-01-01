@@ -284,7 +284,7 @@
             <div class="mt-4">
               <h6 class="flex justify-between mb-1">
                 Autotune
-                <span appTooltip="{{($any(info.autotune).reason || 'status unknown') + ' | ' + (($any(info.autotune).temperatureC || 0) | number: '1.0-1') + ' °C | ' + (($any(info.autotune).powerW || 0) | number: '1.0-1') + ' W (' + (($any(info.autotune).power1mW || 0) | number: '1.0-1') + ' W avg)'}}" tooltipPosition="bottom" [ngClass]="{
+                <span appTooltip="{{autotuneReasonLabel(info.autotune.reason) + ' | ' + (($any(info.autotune).temperatureC || 0) | number: '1.0-1') + ' °C | ' + (($any(info.autotune).powerW || 0) | number: '1.0-1') + ' W (' + (($any(info.autotune).power1mW || 0) | number: '1.0-1') + ' W avg)'}}" tooltipPosition="bottom" [ngClass]="{
                   'text-green-500': info.autotune.state === 'stable' || info.autotune.state === 'climbing' || $any(info.autotune).state === 'holding',
                   'text-yellow-500': info.autotune.state === 'rescuing' || info.autotune.state === 'shaving' || info.autotune.state === 'retreating',
                   'text-red-500': info.autotune.state === 'held',
@@ -292,7 +292,7 @@
                 }">{{info.autotune.state | titlecase}}</span>
               </h6>
               <small class="text-secondary">
-                {{($any(info.autotune).reason || 'waiting') | titlecase}}
+                {{ autotuneReasonLabel(info.autotune.reason) }}
                 @if ($any(info.autotune).efficiencyGhsW > 0) {
                   · {{ $any(info.autotune).efficiencyGhsW | number: '1.2-2' }} Gh/s/W
                 }

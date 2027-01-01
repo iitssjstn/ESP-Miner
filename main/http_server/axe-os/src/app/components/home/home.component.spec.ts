@@ -823,6 +823,12 @@ describe('HomeComponent', () => {
       });
     });
 
+    it('should describe what stopped the autotune climb', () => {
+      expect(component.autotuneReasonLabel('hold_power_limit')).toBe('Stopped by power limit');
+      expect(component.autotuneReasonLabel('some_new_reason')).toBe('some new reason');
+      expect(component.autotuneReasonLabel(undefined)).toBe('Waiting');
+    });
+
     it('should return 0 for response time min/max and undefined for others in getMinForLabel', () => {
       expect(component.getMinForLabel('responseTimeMin')).toBe(0);
       expect(component.getMinForLabel('responseTimeMax')).toBe(0);

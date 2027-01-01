@@ -323,6 +323,7 @@ void autotune_task(void *pvParameters)
     float eval_from_mhz = 0.0f;
     int eval_wait = 0;
 
+    const char * hold_reason = "performance_hold"; // what stopped the climb, shown while holding
     float last_ceiling_mhz = 0.0f;
     int ceiling_age = 0;
 
@@ -475,7 +476,7 @@ void autotune_task(void *pvParameters)
         } else if (unstable) {
             at->reason = instability_reason;
         } else if (performance_mode && at->performance_hold_remaining > 0) {
-            at->reason = "performance_hold";
+            at->reason = hold_reason;
         } else if (at->backoff_remaining > 0) {
             at->reason = "cooldown";
         } else {
@@ -865,9 +866,16 @@ void autotune_task(void *pvParameters)
                                    || at_unstable_ceiling || beyond_blocked)) {
                         at->performance_hold_remaining = PERFORMANCE_HOLD_CHECKS;
                         at->state = AUTOTUNE_STATE_HOLDING;
-                        at->reason = "performance_hold";
-                        ESP_LOGI(TAG, "Performance target reached at %g MHz / %umV - holding for 1 hour",
-                                 core_frequency, core_voltage);
+                        hold_reason = power_ceiling_near ? "hold_power_limit"
+                                      : vr_ceiling_reached ? "hold_vr_temp"
+                                      : input_sagging ? "hold_input_voltage"
+                                      : temp_ceiling_reached ? "hold_max_temp"
+                                      : core_frequency >= max_frequency ? "hold_max_frequency"
+                                      : beyond_blocked ? "hold_sensor_missing"
+                                      : at_unstable_ceiling ? "hold_chip_limit" : "hold_error_rate";
+                        at->reason = hold_reason;
+                        ESP_LOGI(TAG, "Performance target reached at %g MHz / %umV (%s) - holding for 1 hour",
+                                 core_frequency, core_voltage, hold_reason);
                     }
                 }
                 at->stable_checks = 0;
