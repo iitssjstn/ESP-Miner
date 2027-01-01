@@ -6,18 +6,26 @@ import { CheckboxComponent } from '../checkbox/checkbox.component';
 import { FormsModule } from '@angular/forms';
 import { ProgressbarComponent } from '../progressbar/progressbar.component';
 import { provideHttpClient, HttpErrorResponse } from '@angular/common/http';
+import { provideRouter } from '@angular/router';
 import { provideToastr } from 'ngx-toastr';
 import { getHttpErrorMessage } from 'src/app/utils/error-handler';
+import { BehaviorSubject, of, Subject, throwError } from 'rxjs';
+import { LiveDataService } from 'src/app/services/live-data.service';
+import { SystemInfo } from 'src/app/generated/models';
+import { SystemApiService } from 'src/app/services/system.service';
+import { GithubRelease, GithubUpdateService } from 'src/app/services/github-update.service';
 
 describe('UpdateComponent', () => {
   let component: UpdateComponent;
   let fixture: ComponentFixture<UpdateComponent>;
+  let info: BehaviorSubject<SystemInfo>;
 
   beforeEach(() => {
+    info = new BehaviorSubject<SystemInfo>({ version: 'test', otaButtonRequired: 1, otaUnlockRemaining: 0 } as SystemInfo);
     TestBed.configureTestingModule({
-      declarations: [UpdateComponent, ModalComponent],
-      imports: [CheckboxComponent, ProgressbarComponent, FormsModule],
-      providers: [provideHttpClient(), provideToastr()]
+      imports: [CheckboxComponent, ProgressbarComponent, FormsModule, UpdateComponent, ModalComponent],
+      providers: [provideHttpClient(), provideRouter([]), provideToastr(),
+        { provide: LiveDataService, useValue: { info$: info.asObservable(), connected$: of(false) } }]
     });
     fixture = TestBed.createComponent(UpdateComponent);
     component = fixture.componentInstance;
@@ -26,6 +34,73 @@ describe('UpdateComponent', () => {
 
   it('should create', () => {
     expect(component).toBeTruthy();
+  });
+
+  describe('OTA protection', () => {
+    it('blocks firmware and custom web UI uploads while locked', () => {
+      info.next({ ...info.value, useCustomWWW: 1 });
+      fixture.detectChanges();
+      const service = TestBed.inject(SystemApiService);
+      const firmware = spyOn(service, 'performOTAUpdate');
+      const website = spyOn(service, 'performWWWOTAUpdate');
+      component.otaUpdate(new File(['firmware'], 'esp-miner.bin'));
+      component.otaWWWUpdate(new File(['website'], 'www.bin'));
+      expect(firmware).not.toHaveBeenCalled();
+      expect(website).not.toHaveBeenCalled();
+      expect(fixture.nativeElement.querySelector('input[type="file"]').disabled).toBeTrue();
+      const browse: HTMLButtonElement = fixture.nativeElement.querySelector('button[aria-label="Browse firmware"]');
+      const fileInput: HTMLInputElement = fixture.nativeElement.querySelector('input[type="file"]');
+      const openPicker = spyOn(fileInput, 'click');
+      expect(browse.disabled).toBeTrue();
+      expect(fixture.nativeElement.querySelector('button[aria-label="Browse custom web UI"]').disabled).toBeTrue();
+      browse.click();
+      expect(openPicker).not.toHaveBeenCalled();
+    });
+
+    it('unlocks controls on a button press and relocks when the window expires', () => {
+      info.next({ ...info.value, useCustomWWW: 1, otaUnlockRemaining: 120 });
+      fixture.detectChanges();
+      expect(component.otaLocked).toBeFalse();
+      expect(fixture.nativeElement.textContent).toContain('Updates are unlocked for 120 seconds');
+      expect(fixture.nativeElement.querySelector('input[type="file"]').disabled).toBeFalse();
+      const browse: HTMLButtonElement = fixture.nativeElement.querySelector('button[aria-label="Browse firmware"]');
+      const fileInput: HTMLInputElement = fixture.nativeElement.querySelector('input[type="file"]');
+      const openPicker = spyOn(fileInput, 'click');
+      expect(browse.disabled).toBeFalse();
+      expect(fixture.nativeElement.querySelector('button[aria-label="Browse custom web UI"]').disabled).toBeFalse();
+      browse.click();
+      expect(openPicker).toHaveBeenCalledTimes(1);
+      info.next({ ...info.value, otaUnlockRemaining: 0 });
+      fixture.detectChanges();
+      expect(component.otaLocked).toBeTrue();
+      expect(fixture.nativeElement.querySelector('input[type="file"]').disabled).toBeTrue();
+      expect(browse.disabled).toBeTrue();
+      expect(fixture.nativeElement.querySelector('button[aria-label="Browse custom web UI"]').disabled).toBeTrue();
+    });
+
+    it('allows remote uploads when button protection is disabled', () => {
+      info.next({ ...info.value, otaButtonRequired: 0 });
+      const upload = spyOn(TestBed.inject(SystemApiService), 'performOTAUpdate').and.returnValue(of());
+      component.otaUpdate(new File(['firmware'], 'esp-miner.bin'));
+      expect(upload).toHaveBeenCalled();
+      expect(component.otaLocked).toBeFalse();
+    });
+
+    it('does not activate installed firmware while locked', () => {
+      const activate = spyOn(TestBed.inject(SystemApiService), 'switchBootPartition');
+      component.switchPartition('factory');
+      expect(activate).not.toHaveBeenCalled();
+    });
+
+    it('shows the backend error if the unlock expires before an upload starts', () => {
+      info.next({ ...info.value, otaUnlockRemaining: 1 });
+      spyOn(TestBed.inject(SystemApiService), 'performOTAUpdate').and.returnValue(
+        throwError(() => new HttpErrorResponse({ status: 403, error: { message: 'Press the BOOT button to unlock OTA for 120 seconds' } }))
+      );
+      component.otaUpdate(new File(['firmware'], 'esp-miner.bin'));
+      expect(component.updateStatus).toBe('error');
+      expect(component.updateMessage).toContain('Press the BOOT button');
+    });
   });
 
   describe('getHttpErrorMessage', () => {
@@ -77,6 +152,57 @@ describe('UpdateComponent', () => {
       expect(msg).toBe('Write Error (Device: 192.168.1.10)');
     });
   });
+
+  describe('verifyFirmware', () => {
+    const sha = 'ab'.repeat(32);
+    let githubService: GithubUpdateService;
+
+    const release = (digest?: string | null): GithubRelease => ({
+      id: 1,
+      tag_name: 'v2.13.0',
+      name: 'v2.13.0',
+      html_url: 'https://github.com/bitaxeorg/esp-miner/releases/tag/v2.13.0',
+      prerelease: false,
+      assets: [{ name: 'esp-miner.bin', browser_download_url: '', digest }]
+    });
+
+    beforeEach(() => {
+      spyOn(TestBed.inject(SystemApiService), 'getFirmwareChecksum').and.returnValue(
+        of({ partition: 'ota_0', version: 'v2.13.0', size: 1024, sha256: sha })
+      );
+      githubService = TestBed.inject(GithubUpdateService);
+    });
+
+    it('should report a match when the release digest equals the device checksum', () => {
+      const spy = spyOn(githubService, 'getReleaseByTag').and.returnValue(of(release(`sha256:${sha.toUpperCase()}`)));
+      component.verifyFirmware();
+      expect(spy).toHaveBeenCalledWith('v2.13.0');
+      expect(component.verifyStatus).toBe('match');
+      expect(component.releaseChecksum).toBe(sha);
+    });
+
+    it('should report a mismatch when the digests differ', () => {
+      spyOn(githubService, 'getReleaseByTag').and.returnValue(of(release(`sha256:${'cd'.repeat(32)}`)));
+      component.verifyFirmware();
+      expect(component.verifyStatus).toBe('mismatch');
+    });
+
+    it('should report no-digest when the release asset has no digest', () => {
+      spyOn(githubService, 'getReleaseByTag').and.returnValue(of(release(null)));
+      component.verifyFirmware();
+      expect(component.verifyStatus).toBe('no-digest');
+    });
+
+    it('should report no-release when the tag does not exist', () => {
+      spyOn(githubService, 'getReleaseByTag').and.returnValue(throwError(() => new HttpErrorResponse({ status: 404 })));
+      component.verifyFirmware();
+      expect(component.verifyStatus).toBe('no-release');
+    });
+
+    it('should report an error for other failures', () => {
+      spyOn(githubService, 'getReleaseByTag').and.returnValue(throwError(() => new HttpErrorResponse({ status: 500 })));
+      component.verifyFirmware();
+      expect(component.verifyStatus).toBe('error');
+    });
+  });
 });
-
-

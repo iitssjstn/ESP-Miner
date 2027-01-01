@@ -1,5 +1,5 @@
-import { Component, ViewChild, ElementRef } from '@angular/core';
-import { Observable, map } from 'rxjs';
+import { Component, ViewChild, ElementRef, OnDestroy } from '@angular/core';
+import { Observable, Subject, map, switchMap, catchError, of, takeUntil } from 'rxjs';
 import { HttpErrorResponse, HttpEventType } from '@angular/common/http';
 import { getHttpErrorMessage } from 'src/app/utils/error-handler';
 import { ToastrService } from 'ngx-toastr';
@@ -8,17 +8,25 @@ import { SystemApiService } from 'src/app/services/system.service';
 import { LiveDataService } from 'src/app/services/live-data.service';
 import { LocalStorageService } from 'src/app/local-storage.service';
 import { ModalComponent } from '../modal/modal.component';
-import { SystemInfo } from 'src/app/generated/models';
+import { FirmwareChecksum, SystemInfo } from 'src/app/generated/models';
+import { AsyncPipe } from '@angular/common';
+import { RouterLink } from '@angular/router';
+import { CheckboxComponent } from '../checkbox/checkbox.component';
+import { FormsModule } from '@angular/forms';
+
+import { ProgressbarComponent } from '../progressbar/progressbar.component';
 
 const IGNORE_RELEASE_CHECK_WARNING = 'IGNORE_RELEASE_CHECK_WARNING';
 
+export type FirmwareVerifyStatus = 'idle' | 'checking' | 'match' | 'mismatch' | 'no-release' | 'no-digest' | 'error';
+
 @Component({
-    selector: 'app-update',
-    templateUrl: './update.component.html',
-    styleUrls: ['./update.component.scss'],
-    standalone: false
+  selector: 'app-update',
+  templateUrl: './update.component.html',
+  styleUrls: ['./update.component.scss'],
+  imports: [ModalComponent, CheckboxComponent, ProgressbarComponent, FormsModule, AsyncPipe, RouterLink]
 })
-export class UpdateComponent {
+export class UpdateComponent implements OnDestroy {
 
   public firmwareUpdateProgress: number = 0;
   public websiteUpdateProgress: number = 0;
@@ -28,6 +36,7 @@ export class UpdateComponent {
   public latestEspMinerAsset$: Observable<any>;
 
   public info$: Observable<SystemInfo>;
+  public otaLocked = true;
 
   @ViewChild('firmwareUpload') firmwareUpload!: ElementRef<HTMLInputElement>;
   @ViewChild('websiteUpload') websiteUpload!: ElementRef<HTMLInputElement>;
@@ -39,7 +48,14 @@ export class UpdateComponent {
   public updateStatus: 'progress' | 'success' | 'error' = 'progress';
   public updateMessage: string = '';
 
+  public verifyStatus: FirmwareVerifyStatus = 'idle';
+  public deviceChecksum: FirmwareChecksum | null = null;
+  public releaseChecksum: string | null = null;
+  public verifyReleaseUrl: string | null = null;
+
   private currentVersion: string | undefined = undefined;
+  private pendingGithubAction: (() => void) | null = null;
+  private destroy$ = new Subject<void>();
 
   constructor(
     private systemService: SystemApiService,
@@ -59,7 +75,9 @@ export class UpdateComponent {
     this.info$ = this.liveDataService.info$;
 
     // Reload page if firmware version changes
-    this.liveDataService.info$.subscribe(info => {
+    this.liveDataService.info$.pipe(takeUntil(this.destroy$)).subscribe(info => {
+      const buttonRequired = info.otaButtonRequired !== 0;
+      this.otaLocked = buttonRequired && !(info.otaUnlockRemaining > 0);
       if (this.currentVersion === undefined) {
         this.currentVersion = info.version;
       } else if (info.version !== this.currentVersion) {
@@ -68,7 +86,7 @@ export class UpdateComponent {
     });
 
     // Reload page when device comes back online after a successful update
-    this.liveDataService.connected$.subscribe(connected => {
+    this.liveDataService.connected$.pipe(takeUntil(this.destroy$)).subscribe(connected => {
       if (connected && this.updateStatus === 'success') {
         window.location.reload();
       }
@@ -94,6 +112,11 @@ export class UpdateComponent {
 
     if (file.name != 'esp-miner.bin') {
       this.toastrService.error('Incorrect file, looking for esp-miner.bin.');
+      return;
+    }
+
+    if (this.otaLocked) {
+      this.toastrService.error('Press the BOOT button to unlock updates for 120 seconds.');
       return;
     }
 
@@ -141,6 +164,11 @@ export class UpdateComponent {
 
     if (file.name != 'www.bin') {
       this.toastrService.error('Incorrect file, looking for www.bin.');
+      return;
+    }
+
+    if (this.otaLocked) {
+      this.toastrService.error('Press the BOOT button to unlock updates for 120 seconds.');
       return;
     }
 
@@ -198,9 +226,18 @@ export class UpdateComponent {
   }
 
   public handleReleaseCheck(): void {
+    this.requestGithubAccess(() => this.checkLatestRelease = true);
+  }
+
+  public handleFirmwareVerify(): void {
+    this.requestGithubAccess(() => this.verifyFirmware());
+  }
+
+  private requestGithubAccess(action: () => void): void {
     if (this.localStorageService.getBool(IGNORE_RELEASE_CHECK_WARNING)) {
-      this.checkLatestRelease = true;
+      action();
     } else {
+      this.pendingGithubAction = action;
       if (this.privacyModal) {
         this.privacyModal.isVisible = true;
       }
@@ -208,7 +245,8 @@ export class UpdateComponent {
   }
 
   public continueReleaseCheck(skipWarning: boolean): void {
-    this.checkLatestRelease = true;
+    this.pendingGithubAction?.();
+    this.pendingGithubAction = null;
     if (this.privacyModal) {
       this.privacyModal.isVisible = false;
     }
@@ -220,7 +258,53 @@ export class UpdateComponent {
     this.localStorageService.setBool(IGNORE_RELEASE_CHECK_WARNING, true);
   }
 
+  public verifyFirmware(): void {
+    this.verifyStatus = 'checking';
+    this.deviceChecksum = null;
+    this.releaseChecksum = null;
+    this.verifyReleaseUrl = null;
+
+    this.systemService.getFirmwareChecksum().pipe(
+      switchMap(checksum => {
+        this.deviceChecksum = checksum;
+        return this.githubUpdateService.getReleaseByTag(checksum.version).pipe(
+          catchError((err: HttpErrorResponse) => {
+            if (err.status === 404) {
+              return of(null);
+            }
+            throw err;
+          })
+        );
+      })
+    ).subscribe({
+      next: release => {
+        if (!release) {
+          this.verifyStatus = 'no-release';
+          return;
+        }
+
+        this.verifyReleaseUrl = release.html_url;
+        const digest = release.assets?.find(asset => asset.name === 'esp-miner.bin')?.digest;
+        if (!digest?.startsWith('sha256:')) {
+          this.verifyStatus = 'no-digest';
+          return;
+        }
+
+        this.releaseChecksum = digest.substring('sha256:'.length).toLowerCase();
+        this.verifyStatus = this.releaseChecksum === this.deviceChecksum?.sha256.toLowerCase() ? 'match' : 'mismatch';
+      },
+      error: err => {
+        this.verifyStatus = 'error';
+        this.toastrService.error(`Firmware verification failed. ${getHttpErrorMessage(err)}`);
+      }
+    });
+  }
+
   public switchPartition(label: string): void {
+    if (this.otaLocked) {
+      this.toastrService.error('Press the BOOT button to unlock firmware activation for 120 seconds.');
+      return;
+    }
     if (confirm(`Set ${label} as the next boot partition? The device will restart to apply this change.`)) {
       this.systemService.switchBootPartition(label).subscribe({
         next: (resp) => {
@@ -260,5 +344,10 @@ export class UpdateComponent {
         this.toastrService.error(`Failed to change Web UI source. ${getHttpErrorMessage(err)}`);
       }
     });
+  }
+
+  public ngOnDestroy(): void {
+    this.destroy$.next();
+    this.destroy$.complete();
   }
 }

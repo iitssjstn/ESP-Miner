@@ -11,7 +11,6 @@
 #include "freertos/task.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
-#include "esp_netif.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -19,23 +18,26 @@
 
 #include "dns_server.h"
 #include "esp_ota_ops.h"
+#include "esp_app_desc.h"
 #include "esp_wifi.h"
 #include "lwip/inet.h"
 #include <arpa/inet.h>
-#include "lwip/lwip_napt.h"
-#include "lwip/netdb.h"
 #include "lwip/sockets.h"
 
 #include "cJSON.h"
+#include "yyjson.h"
+#include "yyjson_utils.h"
 #include "global_state.h"
 #include "nvs_config.h"
+#include <inttypes.h>
+#include "ota_security.h"
 #include "system.h"
+#include "firmware_checksum.h"
 #include "connect.h"
 #include "statistics_task.h"
 #include "theme_api.h"
 #include "axe-os/api/system/asic_settings.h"
 #include "display.h"
-#include "mdns.h"
 #include "http_server.h"
 #include "embedded_web_ui.h"
 #include "sv2_protocol.h"
@@ -43,93 +45,32 @@
 #include "websocket.h"
 #include "websocket_log.h"
 #include "websocket_api.h"
+#include "http_auth.h"
+#include "ota_api.h"
 #include "system_api_json.h"
 #include "log_buffer.h"
-#include "cjson_utils.h"
 #include "utils.h"
 
 static const char * TAG = "http_server";
 static const char * CORS_TAG = "CORS";
 
-static const char * STATS_LABEL_HASHRATE = "hashrate";
-static const char * STATS_LABEL_HASHRATE_1m = "hashrate_1m";
-static const char * STATS_LABEL_HASHRATE_10m = "hashrate_10m";
-static const char * STATS_LABEL_HASHRATE_1h = "hashrate_1h";
-static const char * STATS_LABEL_ERROR_PERCENTAGE = "errorPercentage";
-static const char * STATS_LABEL_TIMESTAMP = "timestamp";
-static const char * STATS_LABEL_ASIC_TEMP = "asicTemp";
-static const char * STATS_LABEL_ASIC_TEMP2 = "asicTemp2";
-static const char * STATS_LABEL_VR_TEMP = "vrTemp";
-static const char * STATS_LABEL_ASIC_VOLTAGE = "asicVoltage";
-static const char * STATS_LABEL_VOLTAGE = "voltage";
-static const char * STATS_LABEL_POWER = "power";
-static const char * STATS_LABEL_CURRENT = "current";
-static const char * STATS_LABEL_FAN_SPEED = "fanSpeed";
-static const char * STATS_LABEL_FAN_RPM = "fanRpm";
-static const char * STATS_LABEL_FAN2_RPM = "fan2Rpm";
-static const char * STATS_LABEL_WIFI_RSSI = "wifiRssi";
-static const char * STATS_LABEL_FREE_HEAP = "freeHeap";
-static const char * STATS_LABEL_RESPONSE_TIME = "responseTime";
-
-static int system_info_prebuffer_len = 256;
-static int system_statistics_prebuffer_len = 256;
 static int system_wifi_scan_prebuffer_len = 256;
 static int api_common_prebuffer_len = 256;
-
-typedef enum
-{
-    SRC_HASHRATE,
-    SRC_HASHRATE_1m,
-    SRC_HASHRATE_10m,
-    SRC_HASHRATE_1h,
-    SRC_ERROR_PERCENTAGE,
-    SRC_ASIC_TEMP,
-    SRC_ASIC_TEMP2,
-    SRC_VR_TEMP,
-    SRC_ASIC_VOLTAGE,
-    SRC_VOLTAGE,
-    SRC_POWER,
-    SRC_CURRENT,
-    SRC_FAN_SPEED,
-    SRC_FAN_RPM,
-    SRC_FAN2_RPM,
-    SRC_WIFI_RSSI,
-    SRC_FREE_HEAP,
-    SRC_RESPONSE_TIME,
-    SRC_NONE // last
-} DataSource;
 
 DataSource strToDataSource(const char * sourceStr)
 {
     if (NULL != sourceStr) {
-        if (strcmp(sourceStr, STATS_LABEL_HASHRATE) == 0)     return SRC_HASHRATE;
-        if (strcmp(sourceStr, STATS_LABEL_HASHRATE_1m) == 0)  return SRC_HASHRATE_1m;
-        if (strcmp(sourceStr, STATS_LABEL_HASHRATE_10m) == 0) return SRC_HASHRATE_10m;
-        if (strcmp(sourceStr, STATS_LABEL_HASHRATE_1h) == 0)  return SRC_HASHRATE_1h;
-        if (strcmp(sourceStr, STATS_LABEL_ERROR_PERCENTAGE) == 0)  return SRC_ERROR_PERCENTAGE;
-        if (strcmp(sourceStr, STATS_LABEL_VOLTAGE) == 0)      return SRC_VOLTAGE;
-        if (strcmp(sourceStr, STATS_LABEL_POWER) == 0)        return SRC_POWER;
-        if (strcmp(sourceStr, STATS_LABEL_CURRENT) == 0)      return SRC_CURRENT;
-        if (strcmp(sourceStr, STATS_LABEL_ASIC_TEMP) == 0)    return SRC_ASIC_TEMP;
-        if (strcmp(sourceStr, STATS_LABEL_ASIC_TEMP2) == 0)   return SRC_ASIC_TEMP2;
-        if (strcmp(sourceStr, STATS_LABEL_VR_TEMP) == 0)      return SRC_VR_TEMP;
-        if (strcmp(sourceStr, STATS_LABEL_ASIC_VOLTAGE) == 0) return SRC_ASIC_VOLTAGE;
-        if (strcmp(sourceStr, STATS_LABEL_FAN_SPEED) == 0)    return SRC_FAN_SPEED;
-        if (strcmp(sourceStr, STATS_LABEL_FAN_RPM) == 0)      return SRC_FAN_RPM;
-        if (strcmp(sourceStr, STATS_LABEL_FAN2_RPM) == 0)     return SRC_FAN2_RPM;
-        if (strcmp(sourceStr, STATS_LABEL_WIFI_RSSI) == 0)    return SRC_WIFI_RSSI;
-        if (strcmp(sourceStr, STATS_LABEL_FREE_HEAP) == 0)    return SRC_FREE_HEAP;
-        if (strcmp(sourceStr, STATS_LABEL_RESPONSE_TIME) == 0) return SRC_RESPONSE_TIME;
+        for (int i = 0; i < SRC_NONE; i++) {
+            if (strcmp(sourceStr, STATS_LABELS[i]) == 0) {
+                return (DataSource)i;
+            }
+        }
     }
     return SRC_NONE;
 }
 
 static esp_err_t GET_system_logs(httpd_req_t *req)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
-
     httpd_resp_set_type(req, "text/plain");
     httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"bitaxe-logs.txt\"");
 
@@ -154,9 +95,6 @@ static esp_err_t GET_system_logs(httpd_req_t *req)
     return res;
 }
 
-static GlobalState * GLOBAL_STATE;
-static httpd_handle_t server = NULL;
-
 esp_err_t HTTP_send_json(httpd_req_t * req, const cJSON * item, int * prebuffer_len)
 {
     const char * response = cJSON_PrintBuffered(item, *prebuffer_len, false);
@@ -173,19 +111,15 @@ esp_err_t HTTP_send_json(httpd_req_t * req, const cJSON * item, int * prebuffer_
 /* Handler for WiFi scan endpoint */
 static esp_err_t GET_wifi_scan(httpd_req_t *req)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
-
     httpd_resp_set_type(req, "application/json");
 
     // Give some time for the connected flag to take effect
     vTaskDelay(100 / portTICK_PERIOD_MS);
     
-    wifi_ap_record_simple_t ap_records[20];
+    wifi_ap_record_simple_t ap_records[WIFI_SCAN_MAX_AP_COUNT];
     uint16_t ap_count = 0;
 
-    esp_err_t err = wifi_scan(ap_records, &ap_count);
+    esp_err_t err = wifi_scan(ap_records, sizeof(ap_records) / sizeof(ap_records[0]), &ap_count);
     if (err != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "WiFi scan failed");
         return ESP_OK;
@@ -221,14 +155,8 @@ static esp_err_t GET_wifi_scan(httpd_req_t *req)
     } while (0)
 
 #define FILE_PATH_MAX (ESP_VFS_PATH_MAX + 128)
-#define SCRATCH_BUFSIZE (10240)
 #define MESSAGE_QUEUE_SIZE (128)
-
-typedef struct rest_server_context
-{
-    char base_path[ESP_VFS_PATH_MAX + 1];
-    char scratch[SCRATCH_BUFSIZE];
-} rest_server_context_t;
+#define MAX_REST_PAYLOAD_SIZE (16384) /* 16 KB max REST JSON payload */
 
 #define CHECK_FILE_EXTENSION(filename, ext) (strcasecmp(&filename[strlen(filename) - strlen(ext)], ext) == 0)
 
@@ -309,8 +237,96 @@ static void normalize_hostname(char *hostname, size_t max_len) {
     }
 }
 
+// Helper function to check if a hostname is a local network or reserved private domain
+static bool is_local_network_hostname(const char *host_str) {
+    if (host_str == NULL || *host_str == '\0') {
+        return false;
+    }
+
+    // Bare hostname (no dots, only resolvable on local network)
+    if (strchr(host_str, '.') == NULL) {
+        return true;
+    }
+
+    // Reserved / non-routable private local domain suffixes
+    static const char *local_suffixes[] = {
+        ".local",       // RFC 6762 (mDNS)
+        ".lan",         // Common router private LAN domain
+        ".home.arpa",   // RFC 8375 (IETF Home Network)
+        ".internal",    // ICANN-reserved private use
+        ".localdomain", // RFC 6761
+        ".home",        // Common router default
+        ".localhost"    // RFC 6761
+    };
+
+    // A trailing dot is legal DNS syntax (pool.local.), ignore it for the suffix match
+    size_t host_len = strlen(host_str);
+    if (host_str[host_len - 1] == '.') {
+        host_len--;
+    }
+
+    for (size_t i = 0; i < sizeof(local_suffixes) / sizeof(local_suffixes[0]); i++) {
+        size_t suffix_len = strlen(local_suffixes[i]);
+        if (host_len > suffix_len && strncasecmp(host_str + host_len - suffix_len, local_suffixes[i], suffix_len) == 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// A host on the user's own network: private, loopback or link-local address, or a local-only name
+bool is_local_network_host(const char *host)
+{
+    if (host == NULL) {
+        return false;
+    }
+
+    // Strip brackets from an IPv6 literal like [fe80::1]
+    char unbracketed[INET6_ADDRSTRLEN];
+    size_t len = strlen(host);
+    if (len > 2 && host[0] == '[' && host[len - 1] == ']' && len - 2 < sizeof(unbracketed)) {
+        memcpy(unbracketed, host + 1, len - 2);
+        unbracketed[len - 2] = '\0';
+        host = unbracketed;
+    }
+
+    struct in_addr addr;
+    bool is_ipv4 = inet_pton(AF_INET, host, &addr) == 1;
+
+    struct in6_addr addr6;
+    if (!is_ipv4 && inet_pton(AF_INET6, host, &addr6) == 1) {
+        static const uint8_t loopback[16] = { [15] = 1 };
+        static const uint8_t v4_mapped[12] = { [10] = 0xFF, [11] = 0xFF };
+        const uint8_t *b = (const uint8_t *)&addr6;
+        if (memcmp(b, v4_mapped, sizeof(v4_mapped)) != 0) {
+            return memcmp(b, loopback, sizeof(loopback)) == 0 ||
+                   (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) || // fe80::/10 link-local
+                   (b[0] & 0xFE) == 0xFC;                     // fc00::/7 unique local
+        }
+        // IPv4-mapped (::ffff:192.168.1.1) follows the IPv4 rules
+        memcpy(&addr.s_addr, b + 12, sizeof(addr.s_addr));
+        is_ipv4 = true;
+    }
+
+    if (is_ipv4) {
+        uint32_t ip = ntohl(addr.s_addr);
+        return ip_in_private_range(addr.s_addr) == ESP_OK ||
+               (ip >> 24) == 127 ||    // 127.0.0.0/8 loopback
+               (ip >> 16) == 0xA9FE;   // 169.254.0.0/16 link-local
+    }
+
+    return is_local_network_hostname(host);
+}
+
 esp_err_t is_network_allowed(httpd_req_t * req)
 {
+    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
+    if (!GLOBAL_STATE) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+
     if (GLOBAL_STATE->SYSTEM_MODULE.ap_enabled == true) {
         ESP_LOGI(CORS_TAG, "Device in AP mode. Allowing CORS.");
         return ESP_OK;
@@ -382,16 +398,10 @@ esp_err_t is_network_allowed(httpd_req_t * req)
                 strncpy(host_str, host_start, host_len);
                 host_str[host_len] = '\0';
 
-                // Allow any .local hostname (mDNS, inherently local network)
-                size_t hlen = strlen(host_str);
-                if (hlen > 6 && strcasecmp(host_str + hlen - 6, ".local") == 0) {
+                // Allow local network hostnames (bare, .local, .lan, .home.arpa, .internal, etc.)
+                if (is_local_network_hostname(host_str)) {
                     is_local_hostname = true;
-                    ESP_LOGD(CORS_TAG, "Origin host '%s' is a .local mDNS hostname - allowing", host_str);
-                }
-                // Allow any bare hostname (no dots, only resolvable on local network)
-                else if (strchr(host_str, '.') == NULL) {
-                    is_local_hostname = true;
-                    ESP_LOGD(CORS_TAG, "Origin host '%s' is a bare local hostname - allowing", host_str);
+                    ESP_LOGD(CORS_TAG, "Origin host '%s' is a local network hostname - allowing", host_str);
                 }
             }
         }
@@ -428,15 +438,6 @@ esp_err_t is_network_allowed(httpd_req_t * req)
 
     ESP_LOGI(CORS_TAG, "Client is NOT in the private ip ranges or same range as server.");
     return ESP_FAIL;
-}
-
-/* Function for stopping the webserver */
-void stop_webserver(httpd_handle_t server)
-{
-    if (server) {
-        /* Stop the httpd server */
-        httpd_stop(server);
-    }
 }
 
 /* Set HTTP response content type according to file extension */
@@ -477,7 +478,7 @@ esp_err_t set_cors_headers(httpd_req_t * req)
         return ESP_FAIL;
     }
 
-    err = httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
+    err = httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
     if (err != ESP_OK) {
         return ESP_FAIL;
     }
@@ -485,11 +486,56 @@ esp_err_t set_cors_headers(httpd_req_t * req)
     return ESP_OK;
 }
 
+typedef enum {
+    ROUTE_FLAG_NONE                    = 0,
+    ROUTE_FLAG_AUTH_PUBLIC             = 1 << 0,
+    ROUTE_FLAG_AUTH_RECOVERY           = 1 << 1,
+    ROUTE_FLAG_REQUIRE_PHYSICAL_UNLOCK = 1 << 2,
+} route_flags_t;
+
+typedef struct {
+    const char *uri;
+    httpd_method_t method;
+    esp_err_t (*handler)(httpd_req_t *);
+    uint8_t flags;
+    bool is_websocket;
+    esp_err_t (*ws_pre_handshake_cb)(httpd_req_t *);
+    esp_err_t (*ws_post_handshake_cb)(httpd_req_t *);
+} api_route_t;
+
+static esp_err_t rest_api_wrapper(httpd_req_t * req)
+{
+    if (is_network_allowed(req) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
+    }
+
+    if (set_cors_headers(req) != ESP_OK) {
+        httpd_resp_send_500(req);
+        return ESP_OK;
+    }
+
+    const api_route_t *route = (const api_route_t *)req->user_ctx;
+    bool skip_auth = (route->flags & ROUTE_FLAG_AUTH_PUBLIC) ||
+                     ((route->flags & ROUTE_FLAG_AUTH_RECOVERY) && !nvs_config_get_bool(NVS_CONFIG_AUTH_READ_REQUIRED));
+    if (!skip_auth) {
+        if (http_auth_validate(req) != ESP_OK) {
+            return req->content_len > 0 ? ESP_FAIL : ESP_OK;
+        }
+    }
+
+    if ((route->flags & ROUTE_FLAG_REQUIRE_PHYSICAL_UNLOCK) && !ota_security_is_update_allowed()) {
+        httpd_resp_set_hdr(req, "Connection", "close");
+        HTTP_send_json_error(req, "403 Forbidden", "Physical unlock required. Press the BOOT button or use a recovery PIN.");
+        return ESP_FAIL;
+    }
+
+    return route->handler(req);
+}
+
 esp_err_t HTTP_send_json_error(httpd_req_t * req, const char * status, const char * message)
 {
     httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, "application/json");
-    set_cors_headers(req);
 
     cJSON * root = cJSON_CreateObject();
     if (root == NULL) {
@@ -510,6 +556,10 @@ static esp_err_t rest_recovery_handler(httpd_req_t * req)
         return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
     }
 
+    if (http_auth_validate(req) != ESP_OK) {
+        return req->content_len > 0 ? ESP_FAIL : ESP_OK;
+    }
+
     extern const unsigned char recovery_page_start[] asm("_binary_recovery_page_html_start");
     extern const unsigned char recovery_page_end[] asm("_binary_recovery_page_html_end");
     const size_t recovery_page_size = (recovery_page_end - recovery_page_start);
@@ -521,19 +571,9 @@ static esp_err_t rest_recovery_handler(httpd_req_t * req)
 /* Send a 404 as JSON for unhandled api routes */
 static esp_err_t rest_api_common_handler(httpd_req_t * req)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
-
     httpd_resp_set_status(req, "404 Not Found");
 
     httpd_resp_set_type(req, "application/json");
-
-    // Set CORS headers
-    if (set_cors_headers(req) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_OK;
-    }
 
     cJSON * root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "error", "unknown route");
@@ -550,15 +590,14 @@ static bool file_exists(const char *path) {
     return (stat(path, &buffer) == 0);
 }
 
-/* Send HTTP response with the contents of the requested file */
-static esp_err_t rest_common_get_handler_spiffs(httpd_req_t * req)
+/* Send HTTP response with the contents of the requested file from SPIFFS */
+static esp_err_t serve_spiffs_file(httpd_req_t * req)
 {
     char filepath[FILE_PATH_MAX];
     char gz_file[FILE_PATH_MAX];
     uint8_t filePathLength = sizeof(filepath);
 
-    rest_server_context_t * rest_context = (rest_server_context_t *) req->user_ctx;
-    strlcpy(filepath, rest_context->base_path, filePathLength);
+    filepath[0] = '\0';
     if (req->uri[strlen(req->uri) - 1] == '/') {
         strlcat(filepath, "/index.html", filePathLength);
     } else {
@@ -592,16 +631,23 @@ static esp_err_t rest_common_get_handler_spiffs(httpd_req_t * req)
         httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
     }
 
-    char * chunk = rest_context->scratch;
+    char * chunk = (char *)malloc(4096);
+    if (!chunk) {
+        close(fd);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+        return ESP_FAIL;
+    }
+
     ssize_t read_bytes;
     do {
-        /* Read file in chunks into the scratch buffer */
-        read_bytes = read(fd, chunk, SCRATCH_BUFSIZE);
+        /* Read file in chunks into the buffer */
+        read_bytes = read(fd, chunk, 4096);
         if (read_bytes == -1) {
             ESP_LOGE(TAG, "Failed to read file : %s", file_to_open);
         } else if (read_bytes > 0) {
             /* Send the buffer contents as HTTP response chunk */
             if (httpd_resp_send_chunk(req, chunk, read_bytes) != ESP_OK) {
+                free(chunk);
                 close(fd);
                 ESP_LOGE(TAG, "File sending failed!");
                 /* Abort sending file */
@@ -613,6 +659,7 @@ static esp_err_t rest_common_get_handler_spiffs(httpd_req_t * req)
         }
     } while (read_bytes > 0);
     /* Close file after sending complete */
+    free(chunk);
     close(fd);
     ESP_LOGI(TAG, "File sending complete");
     /* Respond with an empty chunk to signal HTTP response completion */
@@ -620,7 +667,8 @@ static esp_err_t rest_common_get_handler_spiffs(httpd_req_t * req)
     return ESP_OK;   
 }
 
-static esp_err_t rest_common_get_handler_embedded(httpd_req_t * req)
+/* Send HTTP response with the contents of the requested file from embedded flash */
+static esp_err_t serve_embedded_file(httpd_req_t * req)
 {
     char rel_path[FILE_PATH_MAX];
     if (req->uri[strlen(req->uri) - 1] == '/') {
@@ -650,19 +698,20 @@ static esp_err_t rest_common_get_handler_embedded(httpd_req_t * req)
     return ESP_OK;
 }
 
+/* Common GET handler for static Web UI files (dispatches to SPIFFS or embedded) */
+static esp_err_t web_ui_get_handler(httpd_req_t * req)
+{
+    if (http_auth_validate(req) != ESP_OK) {
+        return req->content_len > 0 ? ESP_FAIL : ESP_OK;
+    }
+
+    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
+    bool use_custom = nvs_config_get_bool(NVS_CONFIG_USE_CUSTOM_WWW) && GLOBAL_STATE->filesystem_is_available;
+    return use_custom ? serve_spiffs_file(req) : serve_embedded_file(req);
+}
+
 static esp_err_t handle_options_request(httpd_req_t * req)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
-
-    // Set CORS headers for OPTIONS request
-    if (set_cors_headers(req) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_OK;
-    }
-
-    // Send a blank response for OPTIONS request
     httpd_resp_send(req, NULL, 0);
 
     return ESP_OK;
@@ -761,6 +810,7 @@ static bool validate_pool_json(const cJSON *pool_item, int i) {
     if (!validate_number_range(cJSON_GetObjectItem(pool_item, "stratumTLS"), "stratumTLS", 0, 2, i)) return false;
     if (!validate_string_field(cJSON_GetObjectItem(pool_item, "stratumCert"), "stratumCert", 3000, i)) return false;
     if (!validate_bool_or_num(cJSON_GetObjectItem(pool_item, "stratumDecodeCoinbase"), "stratumDecodeCoinbase", i)) return false;
+    if (!validate_bool_or_num(cJSON_GetObjectItem(pool_item, "stratumShareWarning"), "stratumShareWarning", i)) return false;
 
     cJSON *v2chan = cJSON_GetObjectItem(pool_item, "stratumV2ChannelType");
     if (v2chan) {
@@ -777,7 +827,11 @@ static bool validate_pool_json(const cJSON *pool_item, int i) {
     return true;
 }
 
-static bool update_pool_nvs(const cJSON *pool_item, int i) {
+static void update_pool_nvs(const cJSON *pool_item, int i, GlobalState *GLOBAL_STATE, bool *reconnect_required)
+{
+    if (reconnect_required) {
+        *reconnect_required = false;
+    }
     cJSON *p_obj = cJSON_CreateObject();
     
     char *old_json_str = nvs_config_get_string_indexed(NVS_CONFIG_POOL, i);
@@ -813,6 +867,7 @@ static bool update_pool_nvs(const cJSON *pool_item, int i) {
     add_number_field_default(p_obj, pool_item, "stratumTLS", 0);
     add_string_field_default(p_obj, pool_item, "stratumCert", "");
     add_bool_field_default(p_obj, pool_item, "stratumDecodeCoinbase", true);
+    add_bool_field_default(p_obj, pool_item, "stratumShareWarning", true);
     add_string_field_default(p_obj, pool_item, "stratumV2ChannelType", sv2_channel_type_to_string(SV2_CHANNEL_EXTENDED));
     add_string_field_default(p_obj, pool_item, "stratumV2AuthorityPubkey", "");
     add_bool_field_default(p_obj, pool_item, "stratumV2RequireAuth", false);
@@ -832,12 +887,11 @@ static bool update_pool_nvs(const cJSON *pool_item, int i) {
     if (old_json_str) free(old_json_str);
 
     if (modified) {
-        SYSTEM_load_pool_from_nvs(GLOBAL_STATE, i);
+        SYSTEM_load_pool_from_nvs(GLOBAL_STATE, i, reconnect_required);
     }
-    return modified;
 }
 
-bool check_settings_and_update(const cJSON * const root, char **redirect_url)
+bool check_settings_and_update(const cJSON * const root, char **redirect_url, GlobalState * GLOBAL_STATE)
 {
     bool result = true;
     char *old_hostname = NULL;
@@ -872,7 +926,11 @@ bool check_settings_and_update(const cJSON * const root, char **redirect_url)
                 } else {
                     const size_t str_value_len = strlen(item->valuestring);
                     if ((str_value_len < setting->min) || (str_value_len > setting->max)) {
-                        ESP_LOGW(TAG, "Value '%s' for '%s' is out of length (%d-%d)", item->valuestring, setting->rest_name, setting->min, setting->max);
+                        if (key == NVS_CONFIG_AXEOS_PASSWORD || key == NVS_CONFIG_WIFI_PASS) {
+                            ESP_LOGW(TAG, "Value for '%s' is out of length (%d-%d)", setting->rest_name, setting->min, setting->max);
+                        } else {
+                            ESP_LOGW(TAG, "Value '%s' for '%s' is out of length (%d-%d)", item->valuestring, setting->rest_name, setting->min, setting->max);
+                        }
                         result = false;
                     }
                 }
@@ -962,11 +1020,13 @@ bool check_settings_and_update(const cJSON * const root, char **redirect_url)
     }
 
     if (result) {
+        bool auth_settings_changed = false;
         // update NVS (if result is okay) and clean up    
         for (NvsConfigKey key = 0; key < NVS_CONFIG_COUNT; key++) {
             Settings *setting = nvs_config_get_settings(key);
             if (!setting || !setting->rest_name) continue;
             if (key == NVS_CONFIG_POOL) continue;
+            if (key == NVS_CONFIG_DISPLAY && GLOBAL_STATE->DEVICE_CONFIG.pins.i80 != NULL) continue;
 
             cJSON * item = cJSON_GetObjectItem(root, setting->rest_name);
             if (!item) continue;
@@ -979,13 +1039,25 @@ bool check_settings_and_update(const cJSON * const root, char **redirect_url)
                         char normalized_hostname[64];
                         strlcpy(normalized_hostname, item->valuestring, sizeof(normalized_hostname));
                         normalize_hostname(normalized_hostname, sizeof(normalized_hostname));
-                        nvs_config_set_string(key, normalized_hostname);
-                        update_mdns_hostname(normalized_hostname, GLOBAL_STATE);
-                        ESP_LOGI(TAG, "Updated hostname to: %s", normalized_hostname);
+                        if (!nvs_config_set_string(key, normalized_hostname)) {
+                            result = false;
+                        } else {
+                            update_mdns_hostname(normalized_hostname, GLOBAL_STATE);
+                            ESP_LOGI(TAG, "Updated hostname to: %s", normalized_hostname);
+                        }
+                    }
+                    else if ((key == NVS_CONFIG_AXEOS_PASSWORD || key == NVS_CONFIG_WIFI_PASS) &&
+                             strcmp(item->valuestring, "*****") == 0)
+                    {
+                        // Ignore masked password placeholder
                     }
                     else
                     {
-                        nvs_config_set_string(key, item->valuestring);
+                        if (!nvs_config_set_string(key, item->valuestring)) {
+                            result = false;
+                        } else if (key == NVS_CONFIG_AXEOS_PASSWORD) {
+                            auth_settings_changed = true;
+                        }
                     }
 
                     break;
@@ -998,16 +1070,30 @@ bool check_settings_and_update(const cJSON * const root, char **redirect_url)
                 case TYPE_U64:
                     nvs_config_set_u64(key, (uint64_t)item->valuedouble);
                     break;
-                case TYPE_BOOL:
-                    nvs_config_set_bool(key, item->valueint != 0 || cJSON_IsTrue(item));
+                case TYPE_BOOL: {
+                    bool enable = cJSON_IsTrue(item) || (cJSON_IsNumber(item) && item->valueint != 0);
+                    if (key == NVS_CONFIG_OTA_BUTTON_REQUIRED && enable &&
+                        !nvs_config_get_bool(NVS_CONFIG_OTA_BUTTON_REQUIRED)) {
+                        ota_security_lock();
+                    }
+                    if (key == NVS_CONFIG_AUTH_READ_REQUIRED &&
+                        enable != nvs_config_get_bool(NVS_CONFIG_AUTH_READ_REQUIRED)) {
+                        auth_settings_changed = true;
+                    }
+                    nvs_config_set_bool(key, enable);
                     break;
+                }
                 case TYPE_FLOAT:
                     nvs_config_set_float(key, (float)item->valuedouble);
                     break;
             }
         }
 
-        bool modified_pools[MAX_POOLS] = {false};
+        if (auth_settings_changed) {
+            websocket_close_all_clients();
+        }
+
+        bool pool_reconnect_required[MAX_POOLS] = {false};
         // Save pools array to NVS
         if (pools_item && cJSON_IsArray(pools_item)) {
             int size = cJSON_GetArraySize(pools_item);
@@ -1017,35 +1103,33 @@ bool check_settings_and_update(const cJSON * const root, char **redirect_url)
                 if (id_item && cJSON_IsNumber(id_item)) {
                     int idx = id_item->valueint;
                     if (idx >= 0 && idx < MAX_POOLS) {
-                        if (update_pool_nvs(pool_item, idx)) {
-                            modified_pools[idx] = true;
-                        }
+                        update_pool_nvs(pool_item, idx, GLOBAL_STATE, &pool_reconnect_required[idx]);
                     }
                 }
             }
         }
 
         cJSON *use_fallback_item = cJSON_GetObjectItem(root, "useFallbackStratum");
-        bool pool_selection_changed = (cJSON_GetObjectItem(root, "primaryPoolIndex") != NULL) ||
-                                      (cJSON_GetObjectItem(root, "secondaryPoolIndex") != NULL) ||
-                                      (use_fallback_item != NULL);
-        if (pools_item != NULL || pool_selection_changed) {
+        if (pools_item != NULL || use_fallback_item != NULL) {
+            bool old_use_fallback = GLOBAL_STATE->SYSTEM_MODULE.use_fallback_stratum;
+
             SYSTEM_reload_pool_config(GLOBAL_STATE);
 
-            if (use_fallback_item) {
-                GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback = GLOBAL_STATE->SYSTEM_MODULE.use_fallback_stratum;
-            } else if (cJSON_GetObjectItem(root, "primaryPoolIndex") != NULL && !GLOBAL_STATE->SYSTEM_MODULE.use_fallback_stratum) {
-                GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback = false;
-            }
-
-            for (int i = 0; i < MAX_POOLS; i++) {
-                if (modified_pools[i]) {
-                    stratum_notify_pool_modified(GLOBAL_STATE, i);
-                }
-            }
+            bool pool_selection_changed = (GLOBAL_STATE->SYSTEM_MODULE.use_fallback_stratum != old_use_fallback) ||
+                                          (use_fallback_item != NULL);
 
             if (pool_selection_changed) {
+                uint16_t sec_idx = GLOBAL_STATE->SYSTEM_MODULE.secondary_pool_index;
+                GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback =
+                    GLOBAL_STATE->SYSTEM_MODULE.use_fallback_stratum &&
+                    stratum_is_pool_configured(GLOBAL_STATE, sec_idx);
                 stratum_notify_pool_selection_changed(GLOBAL_STATE);
+            } else {
+                for (int i = 0; i < MAX_POOLS; i++) {
+                    if (pool_reconnect_required[i]) {
+                        stratum_notify_pool_modified(GLOBAL_STATE, i);
+                    }
+                }
             }
         }
     }
@@ -1072,39 +1156,46 @@ bool check_settings_and_update(const cJSON * const root, char **redirect_url)
 
 static esp_err_t PATCH_update_settings(httpd_req_t * req)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
-
-    // Set CORS headers
-    if (set_cors_headers(req) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_OK;
-    }
+    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
 
     int total_len = req->content_len;
-    int cur_len = 0;
-    char * buf = ((rest_server_context_t *) (req->user_ctx))->scratch;
-    int received = 0;
-    if (total_len >= SCRATCH_BUFSIZE) {
-        /* Respond with 500 Internal Server Error */
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "content too long");
+    if (total_len <= 0 || total_len > MAX_REST_PAYLOAD_SIZE) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Content length invalid or too large");
         return ESP_OK;
     }
+
+    char * buf = (char *)malloc(total_len + 1);
+    if (!buf) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+        return ESP_FAIL;
+    }
+
+    int cur_len = 0;
     while (cur_len < total_len) {
-        received = httpd_req_recv(req, buf + cur_len, total_len);
+        int received = httpd_req_recv(req, buf + cur_len, total_len - cur_len);
         if (received <= 0) {
-            /* Respond with 500 Internal Server Error */
-            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to post control value");
-            return ESP_OK;
+            free(buf);
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive update payload");
+            return ESP_FAIL;
         }
         cur_len += received;
     }
     buf[total_len] = '\0';
 
     cJSON * root = cJSON_Parse(buf);
+    free(buf);
     if (root == NULL) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_OK;
+    }
+
+    cJSON *ota_button_item = cJSON_GetObjectItem(root, "otaButtonRequired");
+    bool ota_button_required = cJSON_IsTrue(ota_button_item) ||
+                               (cJSON_IsNumber(ota_button_item) && ota_button_item->valueint != 0);
+    if (ota_button_item && (cJSON_IsBool(ota_button_item) || cJSON_IsNumber(ota_button_item)) &&
+        !ota_button_required && !ota_security_is_update_allowed()) {
+        cJSON_Delete(root);
+        HTTP_send_json_error(req, "403 Forbidden", "Press the BOOT button before disabling OTA protection");
         return ESP_OK;
     }
 
@@ -1115,7 +1206,7 @@ static esp_err_t PATCH_update_settings(httpd_req_t * req)
     free(current_hostname);
 
     char *redirect_url = NULL;
-    if (!check_settings_and_update(root, &redirect_url)) {
+    if (!check_settings_and_update(root, &redirect_url, GLOBAL_STATE)) {
         cJSON_Delete(root);
         if (redirect_url) {
             free(redirect_url);
@@ -1155,15 +1246,7 @@ static esp_err_t PATCH_update_settings(httpd_req_t * req)
 
 static esp_err_t POST_identify(httpd_req_t * req)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
-
-    // Set CORS headers
-    if (set_cors_headers(req) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_OK;
-    }
+    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
 
     ESP_LOGI(TAG, "Identify mode enabled for 30s");
 
@@ -1192,16 +1275,6 @@ static esp_err_t POST_identify(httpd_req_t * req)
 
 static esp_err_t POST_restart(httpd_req_t * req)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
-
-    // Set CORS headers
-    if (set_cors_headers(req) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_OK;
-    }
-
     ESP_LOGI(TAG, "Restarting System because of API Request");
 
     httpd_resp_set_type(req, "application/json");
@@ -1231,15 +1304,7 @@ static esp_err_t POST_restart(httpd_req_t * req)
 
 static esp_err_t POST_dismiss_block_found(httpd_req_t * req)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
-
-    // Set CORS headers
-    if (set_cors_headers(req) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_OK;
-    }
+    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
 
     ESP_LOGI(TAG, "Dismissing block found notification");
 
@@ -1266,14 +1331,7 @@ static esp_err_t POST_dismiss_block_found(httpd_req_t * req)
 
 static esp_err_t PUT_system_pool(httpd_req_t *req)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
-
-    if (set_cors_headers(req) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_OK;
-    }
+    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
 
     const char *last_slash = strrchr(req->uri, '/');
     if (!last_slash) {
@@ -1285,18 +1343,24 @@ static esp_err_t PUT_system_pool(httpd_req_t *req)
     }
 
     int total_len = req->content_len;
-    if (total_len <= 0 || total_len >= SCRATCH_BUFSIZE) {
+    if (total_len <= 0 || total_len > MAX_REST_PAYLOAD_SIZE) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid request length");
     }
 
-    char *buf = ((rest_server_context_t *)(req->user_ctx))->scratch;
+    char *buf = (char *)malloc(total_len + 1);
+    if (!buf) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+    }
+
     int received = httpd_req_recv(req, buf, total_len);
     if (received <= 0) {
+        free(buf);
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive request data");
     }
     buf[received] = '\0';
 
     cJSON *root = cJSON_Parse(buf);
+    free(buf);
     if (!root) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
     }
@@ -1306,11 +1370,14 @@ static esp_err_t PUT_system_pool(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid pool configuration payload");
     }
 
-    update_pool_nvs(root, idx);
+    bool reconnect_required = false;
+    update_pool_nvs(root, idx, GLOBAL_STATE, &reconnect_required);
     cJSON_Delete(root);
 
     SYSTEM_reload_pool_config(GLOBAL_STATE);
-    stratum_notify_pool_modified(GLOBAL_STATE, idx);
+    if (reconnect_required) {
+        stratum_notify_pool_modified(GLOBAL_STATE, idx);
+    }
 
     cJSON *resp = cJSON_CreateObject();
     cJSON_AddStringToObject(resp, "message", "Pool updated successfully");
@@ -1323,14 +1390,7 @@ static esp_err_t PUT_system_pool(httpd_req_t *req)
 
 static esp_err_t DELETE_system_pool(httpd_req_t *req)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
-
-    if (set_cors_headers(req) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_OK;
-    }
+    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
 
     const char *last_slash = strrchr(req->uri, '/');
     if (!last_slash) {
@@ -1342,9 +1402,7 @@ static esp_err_t DELETE_system_pool(httpd_req_t *req)
     }
 
     // Check if the index is selected as primary or fallback
-    uint16_t prim = nvs_config_get_u16(NVS_CONFIG_PRIMARY_POOL_INDEX);
-    uint16_t sec = nvs_config_get_u16(NVS_CONFIG_SECONDARY_POOL_INDEX);
-    if (idx == prim || idx == sec) {
+    if (idx == 0 || idx == 1) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Cannot delete a pool that is currently selected as primary or fallback");
     }
 
@@ -1352,7 +1410,7 @@ static esp_err_t DELETE_system_pool(httpd_req_t *req)
     nvs_config_set_string_indexed(NVS_CONFIG_POOL, idx, "");
 
     // Reload in global state memory
-    SYSTEM_load_pool_from_nvs(GLOBAL_STATE, idx);
+    SYSTEM_load_pool_from_nvs(GLOBAL_STATE, idx, NULL);
     SYSTEM_reload_pool_config(GLOBAL_STATE);
 
     cJSON *resp = cJSON_CreateObject();
@@ -1366,14 +1424,7 @@ static esp_err_t DELETE_system_pool(httpd_req_t *req)
 
 static esp_err_t POST_mining_pause(httpd_req_t * req)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
-
-    if (set_cors_headers(req) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_OK;
-    }
+    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
 
     GLOBAL_STATE->SYSTEM_MODULE.mining_paused = true;
     ESP_LOGI(TAG, "Mining paused by API request");
@@ -1392,14 +1443,7 @@ static esp_err_t POST_mining_pause(httpd_req_t * req)
 
 static esp_err_t POST_mining_resume(httpd_req_t * req)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
-
-    if (set_cors_headers(req) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_OK;
-    }
+    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
 
     GLOBAL_STATE->SYSTEM_MODULE.mining_paused = false;
     ESP_LOGI(TAG, "Mining resumed by API request");
@@ -1417,21 +1461,19 @@ static esp_err_t POST_mining_resume(httpd_req_t * req)
 }
 
 /* Simple handler for getting system handler */
-static esp_err_t GET_system_info(httpd_req_t * req)
+static esp_err_t GET_system_info(httpd_req_t *req)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
+    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
 
     httpd_resp_set_type(req, "application/json");
 
-    // Set CORS headers
-    if (set_cors_headers(req) != ESP_OK) {
+    const yyjson_alc *alc = yyjson_psram_alc();
+    yyjson_mut_doc *root_doc = system_api_get_full_doc(GLOBAL_STATE, alc);
+    if (!root_doc) {
         httpd_resp_send_500(req);
-        return ESP_OK;
+        return ESP_FAIL;
     }
-
-    cJSON * root = system_api_get_full_json(GLOBAL_STATE);
+    yyjson_mut_val *root = yyjson_mut_doc_get_root(root_doc);
 
     // Add mDNS-specific fields on top of the base system info
     char * hostname_base = nvs_config_get_string(NVS_CONFIG_HOSTNAME);
@@ -1444,35 +1486,42 @@ static esp_err_t GET_system_info(httpd_req_t * req)
         snprintf(full_hostname, sizeof(full_hostname), "%s.local", hostname_base ? hostname_base : "unknown");
     }
 
-    cJSON_AddStringToObject(root, "fullHostname", full_hostname);
-    if (strlen(mdns_hostname) > 0) {
-        cJSON_AddStringToObject(root, "mdnsHostname", mdns_hostname);
+    yyjson_mut_obj_add_strcpy(root_doc, root, "fullHostname", full_hostname);
+    if (mdns_hostname != NULL && strlen(mdns_hostname) > 0) {
+        yyjson_mut_obj_add_strcpy(root_doc, root, "mdnsHostname", mdns_hostname);
     }
 
     free(hostname_base);
 
-    esp_err_t res = HTTP_send_json(req, root, &system_info_prebuffer_len);
+    size_t len = 0;
+    yyjson_write_err err = {0};
+    char *json_str = yyjson_mut_write_opts(root_doc, YYJSON_WRITE_INF_AND_NAN_AS_NULL | YYJSON_WRITE_ALLOW_INVALID_UNICODE, alc, &len, &err);
+    esp_err_t res = ESP_FAIL;
+    if (json_str) {
+        httpd_resp_set_type(req, "application/json");
+        res = httpd_resp_send(req, json_str, len);
+        yyjson_alc_free(alc, json_str);
+    } else {
+        ESP_LOGE(TAG, "GET_system_info yyjson_mut_write_opts failed: code %u, %s", err.code, err.msg ? err.msg : "unknown");
+        httpd_resp_send_500(req);
+    }
 
-    cJSON_Delete(root);
+    yyjson_mut_doc_free(root_doc);
 
     return res;
 }
 
 static esp_err_t POST_system_boot(httpd_req_t *req)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
+    if (!ota_security_is_update_allowed()) {
+        httpd_resp_set_hdr(req, "Connection", "close");
+        HTTP_send_json_error(req, "403 Forbidden", "Press the BOOT button to unlock firmware activation for 120 seconds");
+        return ESP_FAIL;
     }
 
-    // Set CORS headers
-    if (set_cors_headers(req) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_OK;
-    }
-
-    size_t total_len = req->content_len;
-    if (total_len == 0) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Empty request body");
+    int total_len = req->content_len;
+    if (total_len <= 0 || total_len > MAX_REST_PAYLOAD_SIZE) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Content length invalid or too large");
     }
 
     char *buf = malloc(total_len + 1);
@@ -1536,19 +1585,221 @@ static esp_err_t POST_system_boot(httpd_req_t *req)
     return send_res;
 }
 
-static esp_err_t GET_system_statistics(httpd_req_t * req)
+static esp_err_t send_yyjson_response(httpd_req_t *req, yyjson_mut_doc *doc, const yyjson_alc *alc)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
+    size_t len = 0;
+    char *json_str = yyjson_mut_write_opts(doc, YYJSON_WRITE_NOFLAG, alc, &len, NULL);
+    if (!json_str) {
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t res = httpd_resp_send(req, json_str, len);
+    yyjson_alc_free(alc, json_str);
+    return res;
+}
+
+static esp_err_t GET_security_pin(httpd_req_t *req)
+{
+    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
+    ota_security_status_t status = {0};
+    ota_security_get_status(&status);
+
+    const yyjson_alc *alc = yyjson_psram_alc();
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(alc);
+    if (!doc) {
+        return httpd_resp_send_500(req);
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_bool(doc, root, "pending", status.pending_remaining_s > 0);
+    yyjson_mut_obj_add_uint(doc, root, "pendingRemaining", status.pending_remaining_s);
+    yyjson_mut_obj_add_bool(doc, root, "active", status.active_remaining_s > 0);
+    yyjson_mut_obj_add_uint(doc, root, "activeRemaining", status.active_remaining_s);
+    yyjson_mut_obj_add_uint(doc, root, "attemptsLeft", status.attempts_left);
+    yyjson_mut_obj_add_bool(doc, root, "unlocked", status.unlock_remaining_s > 0);
+    yyjson_mut_obj_add_uint(doc, root, "unlockRemaining", status.unlock_remaining_s);
+    yyjson_mut_obj_add_bool(doc, root, "displayActive", GLOBAL_STATE->SYSTEM_MODULE.is_screen_active);
+
+    esp_err_t res = send_yyjson_response(req, doc, alc);
+    yyjson_mut_doc_free(doc);
+    return res;
+}
+
+static esp_err_t POST_security_pin(httpd_req_t *req)
+{
+    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
+    uint32_t pending_remaining = 0;
+    ota_pin_request_result_t result = ota_security_request_pin(GLOBAL_STATE->SYSTEM_MODULE.is_screen_active, &pending_remaining);
+
+    switch (result) {
+        case OTA_PIN_REQ_NO_DISPLAY:
+            return HTTP_send_json_error(req, "409 Conflict", "No active display available to show recovery PIN");
+        case OTA_PIN_REQ_ALREADY_UNLOCKED:
+            return HTTP_send_json_error(req, "409 Conflict", "Device is already physically unlocked");
+        case OTA_PIN_REQ_ALREADY_ACTIVE:
+            return HTTP_send_json_error(req, "409 Conflict", "A recovery PIN is already active");
+        case OTA_PIN_REQ_STORAGE_ERROR:
+            return HTTP_send_json_error(req, "500 Internal Server Error", "Failed to persist recovery PIN request");
+        case OTA_PIN_REQ_OK:
+        case OTA_PIN_REQ_ALREADY_PENDING:
+            break;
     }
 
+    const yyjson_alc *alc = yyjson_psram_alc();
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(alc);
+    if (!doc) {
+        return httpd_resp_send_500(req);
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_bool(doc, root, "pending", true);
+    yyjson_mut_obj_add_uint(doc, root, "pendingRemaining", pending_remaining);
+    yyjson_mut_obj_add_str(doc, root, "message", "Recovery PIN requested. Power-cycle the device to display the PIN.");
+
+    esp_err_t res = send_yyjson_response(req, doc, alc);
+    yyjson_mut_doc_free(doc);
+    return res;
+}
+
+static esp_err_t POST_security_unlock(httpd_req_t *req)
+{
+    int total_len = req->content_len;
+    if (total_len <= 0 || total_len > 128) {
+        if (total_len > 0) {
+            httpd_resp_set_hdr(req, "Connection", "close");
+        }
+        HTTP_send_json_error(req, "400 Bad Request", "Invalid request payload");
+        return total_len > 0 ? ESP_FAIL : ESP_OK;
+    }
+
+    char buf[128 + YYJSON_PADDING_SIZE];
+    int cur_len = 0;
+    while (cur_len < total_len) {
+        int received = httpd_req_recv(req, buf + cur_len, total_len - cur_len);
+        if (received <= 0) {
+            memset(buf, 0, sizeof(buf));
+            if (received == HTTPD_SOCK_ERR_TIMEOUT) {
+                httpd_resp_set_hdr(req, "Connection", "close");
+                HTTP_send_json_error(req, "408 Request Timeout", "Request timeout");
+                return ESP_FAIL;
+            }
+            return httpd_resp_send_500(req);
+        }
+        cur_len += received;
+    }
+    memset(buf + total_len, 0, YYJSON_PADDING_SIZE);
+
+    yyjson_doc *req_doc = yyjson_read(buf, (size_t)total_len, YYJSON_READ_INSITU);
+    if (!req_doc) {
+        memset(buf, 0, sizeof(buf));
+        return HTTP_send_json_error(req, "400 Bad Request", "Invalid JSON");
+    }
+
+    yyjson_val *pin_item = yyjson_obj_get(yyjson_doc_get_root(req_doc), "pin");
+    const char *pin_str = yyjson_is_str(pin_item) ? yyjson_get_str(pin_item) : NULL;
+    bool valid_format = (pin_str != NULL && yyjson_get_len(pin_item) == OTA_PIN_LENGTH);
+    for (size_t i = 0; valid_format && i < OTA_PIN_LENGTH; i++) {
+        if (pin_str[i] < '0' || pin_str[i] > '9') {
+            valid_format = false;
+        }
+    }
+    if (!valid_format) {
+        yyjson_doc_free(req_doc);
+        memset(buf, 0, sizeof(buf));
+        return HTTP_send_json_error(req, "400 Bad Request", "PIN must be 6 digits");
+    }
+
+    uint32_t attempts_left = 0;
+    ota_pin_verify_result_t result = ota_security_verify_pin(pin_str, &attempts_left);
+    yyjson_doc_free(req_doc);
+    memset(buf, 0, sizeof(buf));
+
+    if (result == OTA_PIN_VERIFY_INACTIVE) {
+        return HTTP_send_json_error(req, "409 Conflict", "No active recovery PIN");
+    }
+
+    const yyjson_alc *alc = yyjson_psram_alc();
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(alc);
+    if (!doc) {
+        return httpd_resp_send_500(req);
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+
+    if (result == OTA_PIN_VERIFY_OK) {
+        yyjson_mut_obj_add_str(doc, root, "message", "OTA unlocked");
+        yyjson_mut_obj_add_uint(doc, root, "otaUnlockRemaining", ota_security_remaining_seconds());
+    } else if (result == OTA_PIN_VERIFY_EXHAUSTED) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        yyjson_mut_obj_add_str(doc, root, "message", "Too many failed attempts. Request a new recovery PIN and power-cycle the device.");
+        yyjson_mut_obj_add_uint(doc, root, "attemptsLeft", 0);
+    } else {
+        httpd_resp_set_status(req, "403 Forbidden");
+        char msg[64];
+        snprintf(msg, sizeof(msg), "Invalid PIN (%" PRIu32 " %s remaining)",
+                 attempts_left, attempts_left == 1 ? "attempt" : "attempts");
+        yyjson_mut_obj_add_strcpy(doc, root, "message", msg);
+        yyjson_mut_obj_add_uint(doc, root, "attemptsLeft", attempts_left);
+    }
+
+    esp_err_t res = send_yyjson_response(req, doc, alc);
+    yyjson_mut_doc_free(doc);
+    return res;
+}
+
+static esp_err_t GET_system_firmware_checksum(httpd_req_t *req)
+{
     httpd_resp_set_type(req, "application/json");
 
-    // Set CORS headers
-    if (set_cors_headers(req) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_OK;
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const char *sha256_hex = NULL;
+    uint32_t image_len = 0;
+    if (running == NULL || firmware_checksum_get_running(&sha256_hex, &image_len) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to compute firmware checksum");
     }
+
+    const esp_app_desc_t *app_desc = esp_app_get_description();
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "partition", running->label);
+    cJSON_AddStringToObject(root, "version", app_desc->version);
+    cJSON_AddNumberToObject(root, "size", image_len);
+    cJSON_AddStringToObject(root, "sha256", sha256_hex);
+
+    esp_err_t res = HTTP_send_json(req, root, &api_common_prebuffer_len);
+    cJSON_Delete(root);
+
+    return res;
+}
+
+struct StatsSerializeContext {
+    yyjson_mut_doc *doc;
+    yyjson_mut_val *statsArray;
+    const int *active_cols;
+    int num_active;
+    const yyjson_alc *alc;
+    char *json_str;
+    size_t len;
+};
+
+static void serialize_stats_cb(const struct StatisticsData *rows, uint16_t count, void *ctx)
+{
+    struct StatsSerializeContext *sc = (struct StatsSerializeContext *)ctx;
+    for (uint16_t i = 0; i < count; i++) {
+        const struct StatisticsData *row = &rows[i];
+        yyjson_mut_val *valueArray = yyjson_mut_arr_add_arr(sc->doc, sc->statsArray);
+        for (int c = 0; c < sc->num_active; c++) {
+            yyjson_mut_val *v = yyjson_mut_raw(sc->doc, row->tokens[sc->active_cols[c]]);
+            yyjson_mut_arr_add_val(valueArray, v);
+        }
+        yyjson_mut_arr_add_uint(sc->doc, valueArray, row->timestamp);
+    }
+    sc->json_str = yyjson_mut_write_opts(sc->doc, YYJSON_WRITE_NOFLAG, sc->alc, &sc->len, NULL);
+}
+
+static esp_err_t GET_system_statistics(httpd_req_t * req)
+{
+    httpd_resp_set_type(req, "application/json");
 
     size_t bufLen = httpd_req_get_url_query_len(req) + 1;
     bool dataSelection[SRC_NONE] = {false};
@@ -1582,89 +1833,78 @@ static esp_err_t GET_system_statistics(httpd_req_t * req)
         }
     }
 
-    // Create object for statistics
-    cJSON * root = cJSON_CreateObject();
-    cJSON_AddNumberToObject(root, "currentTimestamp", (esp_timer_get_time() / 1000));
-
-    cJSON * labelArray = cJSON_CreateArray();
-    if (dataSelection[SRC_HASHRATE]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_HASHRATE)); }
-    if (dataSelection[SRC_HASHRATE_1m]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_HASHRATE_1m)); }
-    if (dataSelection[SRC_HASHRATE_10m]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_HASHRATE_10m)); }
-    if (dataSelection[SRC_HASHRATE_1h]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_HASHRATE_1h)); }
-    if (dataSelection[SRC_ERROR_PERCENTAGE]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_ERROR_PERCENTAGE)); }
-    if (dataSelection[SRC_ASIC_TEMP]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_ASIC_TEMP)); }
-    if (dataSelection[SRC_ASIC_TEMP2]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_ASIC_TEMP2)); }
-    if (dataSelection[SRC_VR_TEMP]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_VR_TEMP)); }
-    if (dataSelection[SRC_ASIC_VOLTAGE]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_ASIC_VOLTAGE)); }
-    if (dataSelection[SRC_VOLTAGE]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_VOLTAGE)); }
-    if (dataSelection[SRC_POWER]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_POWER)); }
-    if (dataSelection[SRC_CURRENT]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_CURRENT)); }
-    if (dataSelection[SRC_FAN_SPEED]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_FAN_SPEED)); }
-    if (dataSelection[SRC_FAN_RPM]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_FAN_RPM)); }
-    if (dataSelection[SRC_FAN2_RPM]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_FAN2_RPM)); }
-    if (dataSelection[SRC_WIFI_RSSI]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_WIFI_RSSI)); }
-    if (dataSelection[SRC_FREE_HEAP]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_FREE_HEAP)); }
-    if (dataSelection[SRC_RESPONSE_TIME]) { cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_RESPONSE_TIME)); }
-    cJSON_AddItemToArray(labelArray, cJSON_CreateString(STATS_LABEL_TIMESTAMP));
-
-    cJSON_AddItemToObject(root, "labels", labelArray);
-
-    cJSON * statsArray = cJSON_AddArrayToObject(root, "statistics");
-    struct StatisticsData statsData;
-    uint16_t index = 0;
-
-    while (getStatisticData(index++, &statsData)) {
-        cJSON * valueArray = cJSON_CreateArray();
-        if (dataSelection[SRC_HASHRATE]) { cJSON_AddItemToArray(valueArray, cJSON_CreateFloat(statsData.hashrate)); }
-        if (dataSelection[SRC_HASHRATE_1m]) { cJSON_AddItemToArray(valueArray, cJSON_CreateFloat(statsData.hashrate_1m)); }
-        if (dataSelection[SRC_HASHRATE_10m]) { cJSON_AddItemToArray(valueArray, cJSON_CreateFloat(statsData.hashrate_10m)); }
-        if (dataSelection[SRC_HASHRATE_1h]) { cJSON_AddItemToArray(valueArray, cJSON_CreateFloat(statsData.hashrate_1h)); }
-        if (dataSelection[SRC_ERROR_PERCENTAGE]) { cJSON_AddItemToArray(valueArray, cJSON_CreateFloat(statsData.errorPercentage)); }
-        if (dataSelection[SRC_ASIC_TEMP]) { cJSON_AddItemToArray(valueArray, cJSON_CreateFloat(statsData.chipTemperature)); }
-        if (dataSelection[SRC_ASIC_TEMP2]) { cJSON_AddItemToArray(valueArray, cJSON_CreateFloat(statsData.chipTemperature2)); }
-        if (dataSelection[SRC_VR_TEMP]) { cJSON_AddItemToArray(valueArray, cJSON_CreateFloat(statsData.vrTemperature)); }
-        if (dataSelection[SRC_ASIC_VOLTAGE]) { cJSON_AddItemToArray(valueArray, cJSON_CreateNumber(statsData.coreVoltageActual)); }
-        if (dataSelection[SRC_VOLTAGE]) { cJSON_AddItemToArray(valueArray, cJSON_CreateFloat(statsData.voltage)); }
-        if (dataSelection[SRC_POWER]) { cJSON_AddItemToArray(valueArray, cJSON_CreateFloat(statsData.power)); }
-        if (dataSelection[SRC_CURRENT]) { cJSON_AddItemToArray(valueArray, cJSON_CreateFloat(statsData.current)); }
-        if (dataSelection[SRC_FAN_SPEED]) { cJSON_AddItemToArray(valueArray, cJSON_CreateFloat(statsData.fanSpeed)); }
-        if (dataSelection[SRC_FAN_RPM]) { cJSON_AddItemToArray(valueArray, cJSON_CreateNumber(statsData.fanRPM)); }
-        if (dataSelection[SRC_FAN2_RPM]) { cJSON_AddItemToArray(valueArray, cJSON_CreateNumber(statsData.fan2RPM)); }
-        if (dataSelection[SRC_WIFI_RSSI]) { cJSON_AddItemToArray(valueArray, cJSON_CreateNumber(statsData.wifiRSSI)); }
-        if (dataSelection[SRC_FREE_HEAP]) { cJSON_AddItemToArray(valueArray, cJSON_CreateNumber(statsData.freeHeap)); }
-        if (dataSelection[SRC_RESPONSE_TIME]) { cJSON_AddItemToArray(valueArray, cJSON_CreateFloat(statsData.responseTime)); }
-        cJSON_AddItemToArray(valueArray, cJSON_CreateNumber(statsData.timestamp));
-
-        cJSON_AddItemToArray(statsArray, valueArray);
+    // Optimize TCP socket latency
+    int sockfd = httpd_req_to_sockfd(req);
+    if (sockfd >= 0) {
+        int enable = 1;
+        setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable));
     }
 
-    esp_err_t res = HTTP_send_json(req, root, &system_statistics_prebuffer_len);
+    const yyjson_alc *alc = yyjson_psram_alc();
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(alc);
+    if (!doc) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
 
-    cJSON_Delete(root);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
 
+    yyjson_mut_obj_add_uint(doc, root, "currentTimestamp", (uint64_t)(esp_timer_get_time() / 1000));
+
+    yyjson_mut_val *labelArray = yyjson_mut_obj_add_arr(doc, root, "labels");
+    int active_cols[SRC_NONE];
+    int num_active = 0;
+    for (int i = 0; i < SRC_NONE; i++) {
+        if (dataSelection[i]) {
+            active_cols[num_active++] = i;
+            yyjson_mut_arr_add_str(doc, labelArray, STATS_LABELS[i]);
+        }
+    }
+    yyjson_mut_arr_add_str(doc, labelArray, "timestamp");
+
+    yyjson_mut_val *statsArray = yyjson_mut_obj_add_arr(doc, root, "statistics");
+
+    struct StatsSerializeContext serialize_ctx = {
+        .doc = doc,
+        .statsArray = statsArray,
+        .active_cols = active_cols,
+        .num_active = num_active,
+        .alc = alc,
+        .json_str = NULL,
+        .len = 0,
+    };
+
+    withStatisticsData(serialize_stats_cb, &serialize_ctx);
+
+    if (!serialize_ctx.json_str) {
+        yyjson_mut_doc_free(doc);
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+
+    esp_err_t res = httpd_resp_send(req, serialize_ctx.json_str, serialize_ctx.len);
+
+    yyjson_alc_free(alc, serialize_ctx.json_str);
+    yyjson_mut_doc_free(doc);
     return res;
 }
 
 static esp_err_t GET_scoreboard(httpd_req_t * req)
 {
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
+    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
 
     httpd_resp_set_type(req, "application/json");
-
-    // Set CORS headers
-    if (set_cors_headers(req) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_OK;
-    }
 
     Scoreboard *scoreboard = &GLOBAL_STATE->SYSTEM_MODULE.scoreboard;
     cJSON * root = cJSON_CreateArray();
 
     if (xSemaphoreTake(scoreboard->mutex, portMAX_DELAY) == pdTRUE) {
-        for (int i = 0; i < scoreboard->count; i++) {
+        for (int i = 0; i < MAX_SCOREBOARD; i++) {
             const ScoreboardEntry *e = &scoreboard->entries[i];
+            if (e->difficulty <= 0.0) {
+                break;
+            }
             cJSON *entry = cJSON_CreateObject();
 
             char nonce_str[9], version_bits_str[9];
@@ -1695,176 +1935,13 @@ static esp_err_t GET_scoreboard(httpd_req_t * req)
     return res;
 }
 
-esp_err_t POST_WWW_update(httpd_req_t * req)
-{
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
-
-    wifi_mode_t mode;
-    esp_wifi_get_mode(&mode);
-    if (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA)
-    {
-        HTTP_send_json_error(req, "500 Internal Server Error", "Not allowed in AP mode");
-        return ESP_OK;
-    }
-
-    GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update = true;
-    snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_filename, 20, "www.bin");
-    snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Starting...");
-
-    char buf[1000];
-    int remaining = req->content_len;
-
-    const esp_partition_t * www_partition =
-        esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "www");
-    if (www_partition == NULL) {
-        HTTP_send_json_error(req, "500 Internal Server Error", "WWW partition not found");
-        return ESP_OK;
-    }
-
-    // Don't attempt to write more than what can be stored in the partition
-    if (remaining > www_partition->size) {
-        HTTP_send_json_error(req, "400 Bad Request", "File provided is too large for device");
-        return ESP_OK;
-    }
-
-    // Erase the entire www partition before writing, in chunks to prevent WDT timeout
-    size_t erase_size = 65536; // 64KB chunks
-    for (size_t offset = 0; offset < www_partition->size; offset += erase_size) {
-        size_t size_to_erase = MIN(erase_size, www_partition->size - offset);
-        ESP_ERROR_CHECK(esp_partition_erase_range(www_partition, offset, size_to_erase));
-        vTaskDelay(10 / portTICK_PERIOD_MS);
-    }
-
-    int chunks = 0;
-    while (remaining > 0) {
-        int recv_len = httpd_req_recv(req, buf, MIN(remaining, sizeof(buf)));
-
-        if (recv_len == HTTPD_SOCK_ERR_TIMEOUT) {
-            continue;
-        } else if (recv_len <= 0) {
-            snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Protocol Error");
-            HTTP_send_json_error(req, "500 Internal Server Error", "Protocol Error");
-            return ESP_FAIL;
-        }
-
-        if (esp_partition_write(www_partition, www_partition->size - remaining, (const void *) buf, recv_len) != ESP_OK) {
-            snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Write Error");
-            HTTP_send_json_error(req, "500 Internal Server Error", "Write Error");
-            return ESP_FAIL;
-        }
-
-
-        uint8_t percentage = 100 - ((remaining * 100 / req->content_len));
-        snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Working (%d%%)", percentage);
-
-        remaining -= recv_len;
-
-        chunks++;
-        if (chunks % 16 == 0) {
-            vTaskDelay(10 / portTICK_PERIOD_MS);
-        }
-    }
-    httpd_resp_set_type(req, "text/plain");
-    httpd_resp_sendstr(req, "WWW update complete, rebooting now!\n");
-    nvs_config_set_bool(NVS_CONFIG_USE_CUSTOM_WWW, true);
-
-    snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Rebooting...");
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
-    GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update = false;
-    esp_restart();
-
-    return ESP_OK;
-}
-
-/*
- * Handle OTA file upload
- */
-esp_err_t POST_OTA_update(httpd_req_t * req)
-{
-    if (is_network_allowed(req) != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
-    }
-
-    wifi_mode_t mode;
-    esp_wifi_get_mode(&mode);
-    if (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA)
-    {
-        HTTP_send_json_error(req, "500 Internal Server Error", "Not allowed in AP mode");
-        return ESP_OK;
-    }
-    
-    GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update = true;
-    snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_filename, 20, "esp-miner.bin");
-    snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Starting...");
-
-    char buf[1000];
-    esp_ota_handle_t ota_handle;
-    int remaining = req->content_len;
-
-    const esp_partition_t * ota_partition = esp_ota_get_next_update_partition(NULL);
-    ESP_ERROR_CHECK(esp_ota_begin(ota_partition, OTA_SIZE_UNKNOWN, &ota_handle));
-
-    int chunks = 0;
-    while (remaining > 0) {
-        int recv_len = httpd_req_recv(req, buf, MIN(remaining, sizeof(buf)));
-
-        // Timeout Error: Just retry
-        if (recv_len == HTTPD_SOCK_ERR_TIMEOUT) {
-            continue;
-
-            // Serious Error: Abort OTA
-        } else if (recv_len <= 0) {
-            snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Protocol Error");
-            HTTP_send_json_error(req, "500 Internal Server Error", "Protocol Error");
-            return ESP_FAIL;
-        }
-
-        // Successful Upload: Flash firmware chunk
-        if (esp_ota_write(ota_handle, (const void *) buf, recv_len) != ESP_OK) {
-            esp_ota_abort(ota_handle);
-            snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Write Error");
-            HTTP_send_json_error(req, "500 Internal Server Error", "Write Error");
-            return ESP_FAIL;
-        }
-
-        uint8_t percentage = 100 - ((remaining * 100 / req->content_len));
-
-        snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Working (%d%%)", percentage);
-
-        remaining -= recv_len;
-
-        chunks++;
-        if (chunks % 16 == 0) {
-            vTaskDelay(10 / portTICK_PERIOD_MS);
-        }
-    }
-
-    // Validate and switch to new OTA image and reboot
-    if (esp_ota_end(ota_handle) != ESP_OK || esp_ota_set_boot_partition(ota_partition) != ESP_OK) {
-        snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Validation Error");
-        HTTP_send_json_error(req, "500 Internal Server Error", "Validation / Activation Error");
-        return ESP_OK;
-    }
-
-    snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Rebooting...");
-
-    // Reset custom WWW so the newly flashed firmware defaults to its matching embedded Web UI
-    SYSTEM_reset_custom_www();
-
-    httpd_resp_set_type(req, "text/plain");
-    httpd_resp_sendstr(req, "Firmware update complete, rebooting now!\n");
-    ESP_LOGI(TAG, "Restarting System because of Firmware update complete");
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
-    esp_restart();
-
-    return ESP_OK;
-}
-
 // HTTP Error (404) Handler - Redirects all requests to the root page
 esp_err_t http_404_error_handler(httpd_req_t * req, httpd_err_code_t err)
 {
+    if (http_auth_validate(req) != ESP_OK) {
+        return req->content_len > 0 ? ESP_FAIL : ESP_OK;
+    }
+
     // Set status
     httpd_resp_set_status(req, "302 Temporary Redirect");
     // Redirect to the "/" root directory
@@ -1876,230 +1953,93 @@ esp_err_t http_404_error_handler(httpd_req_t * req, httpd_err_code_t err)
     return ESP_OK;
 }
 
-esp_err_t start_rest_server(GlobalState * global_state)
+esp_err_t start_rest_server(GlobalState * GLOBAL_STATE)
 {
-    GLOBAL_STATE = global_state;
-    // Initialize the ASIC API with the global state
-    asic_api_init(GLOBAL_STATE);
-    const char * base_path = "";
+    static const api_route_t routes[] = {
+        // CORS preflight
+        { .uri = "/api/*",                         .method = HTTP_OPTIONS, .handler = handle_options_request,     .flags = ROUTE_FLAG_AUTH_PUBLIC },
 
-    REST_CHECK(base_path, "wrong base path", err);
-    rest_server_context_t * rest_context = calloc(1, sizeof(rest_server_context_t));
-    REST_CHECK(rest_context, "No memory for rest context", err);
-    strlcpy(rest_context->base_path, base_path, sizeof(rest_context->base_path));
+        // Security & physical recovery
+        { .uri = "/api/security/pin",              .method = HTTP_GET,     .handler = GET_security_pin,           .flags = ROUTE_FLAG_AUTH_RECOVERY },
+        { .uri = "/api/security/pin",              .method = HTTP_POST,    .handler = POST_security_pin,          .flags = ROUTE_FLAG_AUTH_RECOVERY },
+        { .uri = "/api/security/unlock",           .method = HTTP_POST,    .handler = POST_security_unlock,       .flags = ROUTE_FLAG_AUTH_RECOVERY },
+
+        // System queries & telemetry
+        { .uri = "/api/system/asic",               .method = HTTP_GET,     .handler = GET_system_asic },
+        { .uri = "/api/system/firmware/checksum",  .method = HTTP_GET,     .handler = GET_system_firmware_checksum },
+        { .uri = "/api/system/info",               .method = HTTP_GET,     .handler = GET_system_info },
+        { .uri = "/api/system/logs",               .method = HTTP_GET,     .handler = GET_system_logs },
+        { .uri = "/api/system/scoreboard",         .method = HTTP_GET,     .handler = GET_scoreboard },
+        { .uri = "/api/system/statistics",         .method = HTTP_GET,     .handler = GET_system_statistics },
+        { .uri = "/api/system/wifi/scan",          .method = HTTP_GET,     .handler = GET_wifi_scan },
+
+        // Settings & pools
+        { .uri = "/api/system",                    .method = HTTP_PATCH,   .handler = PATCH_update_settings },
+        { .uri = "/api/system/pools/*",            .method = HTTP_PUT,     .handler = PUT_system_pool },
+        { .uri = "/api/system/pools/*",            .method = HTTP_DELETE,  .handler = DELETE_system_pool },
+
+        // System actions & OTA updates
+        { .uri = "/api/system/blockFound/dismiss", .method = HTTP_POST,    .handler = POST_dismiss_block_found },
+        { .uri = "/api/system/boot",               .method = HTTP_POST,    .handler = POST_system_boot,           .flags = ROUTE_FLAG_REQUIRE_PHYSICAL_UNLOCK },
+        { .uri = "/api/system/identify",           .method = HTTP_POST,    .handler = POST_identify },
+        { .uri = "/api/system/OTA",                .method = HTTP_POST,    .handler = POST_OTA_update,            .flags = ROUTE_FLAG_REQUIRE_PHYSICAL_UNLOCK },
+        { .uri = "/api/system/OTAWWW",             .method = HTTP_POST,    .handler = POST_WWW_update,            .flags = ROUTE_FLAG_REQUIRE_PHYSICAL_UNLOCK },
+        { .uri = "/api/system/pause",              .method = HTTP_POST,    .handler = POST_mining_pause },
+        { .uri = "/api/system/restart",            .method = HTTP_POST,    .handler = POST_restart },
+        { .uri = "/api/system/resume",             .method = HTTP_POST,    .handler = POST_mining_resume },
+
+        // Theme configuration
+        { .uri = "/api/theme",                     .method = HTTP_GET,     .handler = theme_get_handler },
+        { .uri = "/api/theme",                     .method = HTTP_POST,    .handler = theme_post_handler },
+
+        // WebSockets
+        { .uri = "/api/ws",                        .method = HTTP_GET,     .handler = websocket_handler, .is_websocket = true, .ws_pre_handshake_cb = websocket_pre_handshake, .ws_post_handshake_cb = websocket_post_handshake_logs },
+        { .uri = "/api/ws/live",                   .method = HTTP_GET,     .handler = websocket_handler, .is_websocket = true, .ws_pre_handshake_cb = websocket_pre_handshake, .ws_post_handshake_cb = websocket_post_handshake_api },
+
+        // Standalone recovery page
+        { .uri = "/recovery",                      .method = HTTP_GET,     .handler = rest_recovery_handler },
+
+        // Fallbacks / Catch-alls (must remain last)
+        { .uri = "/api/*",                         .method = HTTP_ANY,     .handler = rest_api_common_handler },
+        { .uri = "/*",                             .method = HTTP_GET,     .handler = web_ui_get_handler },
+    };
+    size_t num_routes = sizeof(routes) / sizeof(routes[0]);
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.task_priority = 4;
+    config.global_user_ctx = GLOBAL_STATE;
     config.uri_match_fn = httpd_uri_match_wildcard;
     config.stack_size = 8192;
     config.max_open_sockets = 20;
-    config.max_uri_handlers = 25;
+    config.max_uri_handlers = num_routes + 4;
     config.close_fn = websocket_close_fn;
     config.lru_purge_enable = true;
     config.keep_alive_enable = true;
 
-    ESP_LOGI(TAG, "Starting HTTP Server");
+    ESP_LOGI(TAG, "Starting HTTP Server (routes: %zu, max_uri_handlers: %u)", num_routes, config.max_uri_handlers);
+    
+    httpd_handle_t server = NULL;
+
     REST_CHECK(httpd_start(&server, &config) == ESP_OK, "Start server failed", err_start);
 
     // Initialize the WebSocket registry with the valid server handle
     websocket_init(server);
 
-    httpd_uri_t api_options_uri = {
-        .uri = "/api/*", 
-        .method = HTTP_OPTIONS, 
-        .handler = handle_options_request, 
-        .user_ctx = NULL
-    };
-    httpd_register_uri_handler(server, &api_options_uri);
-
-    httpd_uri_t recovery_explicit_get_uri = {
-        .uri = "/recovery", 
-        .method = HTTP_GET, 
-        .handler = rest_recovery_handler, 
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &recovery_explicit_get_uri);
-    
-    // Register theme API endpoints
-    ESP_ERROR_CHECK(register_theme_api_endpoints(server, rest_context));
-
-    /* URI handler for fetching system info */
-    httpd_uri_t system_info_get_uri = {
-        .uri = "/api/system/info", 
-        .method = HTTP_GET, 
-        .handler = GET_system_info, 
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &system_info_get_uri);
-
-    /* URI handler for setting boot partition */
-    httpd_uri_t system_boot_post_uri = {
-        .uri = "/api/system/boot", 
-        .method = HTTP_POST, 
-        .handler = POST_system_boot, 
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &system_boot_post_uri);
-
-    /* URI handler for fetching system asic values */
-    httpd_uri_t system_asic_get_uri = {
-        .uri = "/api/system/asic", 
-        .method = HTTP_GET, 
-        .handler = GET_system_asic, 
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &system_asic_get_uri);
-
-    /* URI handler for fetching system statistic values */
-    httpd_uri_t system_statistics_get_uri = {
-        .uri = "/api/system/statistics", 
-        .method = HTTP_GET, 
-        .handler = GET_system_statistics, 
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &system_statistics_get_uri);
-
-    httpd_uri_t scoreboard_get_uri = {
-        .uri = "/api/system/scoreboard",
-        .method = HTTP_GET,
-        .handler = GET_scoreboard,
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &scoreboard_get_uri);
-
-    /* URI handler for WiFi scan */
-    httpd_uri_t wifi_scan_get_uri = {
-        .uri = "/api/system/wifi/scan",
-        .method = HTTP_GET,
-        .handler = GET_wifi_scan,
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &wifi_scan_get_uri);
-
-    /* URI handler for fetching system logs */
-    httpd_uri_t system_logs_get_uri = {
-        .uri = "/api/system/logs",
-        .method = HTTP_GET,
-        .handler = GET_system_logs,
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &system_logs_get_uri);
-
-    httpd_uri_t system_identify_uri = {
-        .uri = "/api/system/identify", .method = HTTP_POST, 
-        .handler = POST_identify, 
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &system_identify_uri);
-
-    httpd_uri_t system_restart_uri = {
-        .uri = "/api/system/restart", .method = HTTP_POST, 
-        .handler = POST_restart, 
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &system_restart_uri);
-
-    httpd_uri_t system_mining_pause_uri = {
-        .uri = "/api/system/pause",
-        .method = HTTP_POST,
-        .handler = POST_mining_pause,
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &system_mining_pause_uri);
-
-    httpd_uri_t system_mining_resume_uri = {
-        .uri = "/api/system/resume",
-        .method = HTTP_POST,
-        .handler = POST_mining_resume,
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &system_mining_resume_uri);
-
-    httpd_uri_t system_dismiss_block_found_uri = {
-        .uri = "/api/system/blockFound/dismiss",
-        .method = HTTP_POST, 
-        .handler = POST_dismiss_block_found, 
-        .user_ctx = NULL
-    };
-    httpd_register_uri_handler(server, &system_dismiss_block_found_uri);
-
-    httpd_uri_t update_system_settings_uri = {
-        .uri = "/api/system", 
-        .method = HTTP_PATCH, 
-        .handler = PATCH_update_settings, 
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &update_system_settings_uri);
-
-    httpd_uri_t system_pool_put_uri = {
-        .uri = "/api/system/pools/*",
-        .method = HTTP_PUT,
-        .handler = PUT_system_pool,
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &system_pool_put_uri);
-
-    httpd_uri_t system_pool_delete_uri = {
-        .uri = "/api/system/pools/*",
-        .method = HTTP_DELETE,
-        .handler = DELETE_system_pool,
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &system_pool_delete_uri);
-
-    httpd_uri_t update_post_ota_firmware = {
-        .uri = "/api/system/OTA", 
-        .method = HTTP_POST, 
-        .handler = POST_OTA_update, 
-        .user_ctx = NULL
-    };
-    httpd_register_uri_handler(server, &update_post_ota_firmware);
-
-    httpd_uri_t update_post_ota_www = {
-        .uri = "/api/system/OTAWWW", 
-        .method = HTTP_POST, 
-        .handler = POST_WWW_update, 
-        .user_ctx = NULL
-    };
-    httpd_register_uri_handler(server, &update_post_ota_www);
-
-    httpd_uri_t ws = {
-        .uri = "/api/ws", 
-        .method = HTTP_GET, 
-        .handler = websocket_handler, 
-        .user_ctx = (void *)WS_TYPE_LOGS, 
-        .is_websocket = true,
-        .ws_pre_handshake_cb = websocket_pre_handshake,
-        .ws_post_handshake_cb = websocket_post_handshake
-    };
-    httpd_register_uri_handler(server, &ws);
-
-    httpd_uri_t ws_live = {
-        .uri = "/api/ws/live", 
-        .method = HTTP_GET, 
-        .handler = websocket_handler, 
-        .user_ctx = (void *)WS_TYPE_API, 
-        .is_websocket = true,
-        .ws_pre_handshake_cb = websocket_pre_handshake,
-        .ws_post_handshake_cb = websocket_post_handshake
-    };
-    httpd_register_uri_handler(server, &ws_live);
-
-    httpd_uri_t api_common_uri = {
-        .uri = "/api/*",
-        .method = HTTP_ANY,
-        .handler = rest_api_common_handler,
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &api_common_uri);
-    /* URI handler for getting web server files */
-    bool use_custom = nvs_config_get_bool(NVS_CONFIG_USE_CUSTOM_WWW) && GLOBAL_STATE->filesystem_is_available;
-    httpd_uri_t common_get_uri = {
-        .uri = "/*", 
-        .method = HTTP_GET, 
-        .handler = use_custom ? rest_common_get_handler_spiffs : rest_common_get_handler_embedded, 
-        .user_ctx = rest_context
-    };
-    httpd_register_uri_handler(server, &common_get_uri);
+    for (size_t i = 0; i < num_routes; i++) {
+        httpd_uri_t entry = {
+            .uri = routes[i].uri,
+            .method = routes[i].method,
+            .handler = routes[i].handler,
+            .is_websocket = routes[i].is_websocket,
+            .ws_pre_handshake_cb = routes[i].ws_pre_handshake_cb,
+            .ws_post_handshake_cb = routes[i].ws_post_handshake_cb,
+        };
+        if (strncmp(entry.uri, "/api/", 5) == 0 && !entry.is_websocket) {
+            entry.user_ctx = (void *)&routes[i];
+            entry.handler = rest_api_wrapper;
+        }
+        ESP_ERROR_CHECK(httpd_register_uri_handler(server, &entry));
+    }
 
     httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, http_404_error_handler);
 
@@ -2121,7 +2061,5 @@ esp_err_t start_rest_server(GlobalState * global_state)
 
     return ESP_OK;
 err_start:
-    free(rest_context);
-err:
     return ESP_FAIL;
 }

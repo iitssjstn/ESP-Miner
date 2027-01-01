@@ -1,7 +1,7 @@
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { getHttpErrorMessage } from 'src/app/utils/error-handler';
 import { Component, Input, OnInit } from '@angular/core';
-import { FormBuilder, FormGroup, Validators } from '@angular/forms';
+import { FormBuilder, FormGroup, Validators, FormsModule, ReactiveFormsModule } from '@angular/forms';
 import { ToastrService } from 'ngx-toastr';
 import { finalize } from 'rxjs/operators';
 import { BehaviorSubject, Observable } from 'rxjs';
@@ -9,15 +9,19 @@ import { DialogService } from 'src/app/services/dialog.service';
 import { LoadingService } from 'src/app/services/loading.service';
 import { LiveDataService } from 'src/app/services/live-data.service';
 import { SystemApiService } from 'src/app/services/system.service';
+import { AuthService } from 'src/app/services/auth.service';
 import { WifiNetwork } from 'src/app/generated/models';
 import { first } from 'rxjs/operators';
 import { ISystemUpdateResponse } from 'src/models/ISystemUpdateResponse';
+import { TooltipTextIconComponent } from '../tooltip-text-icon/tooltip-text-icon.component';
+import { TooltipDirective } from '../../directives/tooltip.directive';
+import { CheckboxComponent } from '../checkbox/checkbox.component';
 
 @Component({
-    selector: 'app-network-edit',
-    templateUrl: './network.edit.component.html',
-    styleUrls: ['./network.edit.component.scss'],
-    standalone: false
+  selector: 'app-network-edit',
+  templateUrl: './network.edit.component.html',
+  styleUrls: ['./network.edit.component.scss'],
+  imports: [FormsModule, ReactiveFormsModule, TooltipTextIconComponent, TooltipDirective, CheckboxComponent]
 })
 export class NetworkEditComponent implements OnInit {
   private formSubject = new BehaviorSubject<FormGroup | null>(null);
@@ -33,6 +37,7 @@ export class NetworkEditComponent implements OnInit {
     private fb: FormBuilder,
     private systemService: SystemApiService,
     private liveDataService: LiveDataService,
+    private authService: AuthService,
     private toastr: ToastrService,
     private loadingService: LoadingService,
     private http: HttpClient,
@@ -48,7 +53,7 @@ export class NetworkEditComponent implements OnInit {
           hostname: [info.hostname, [Validators.required]],
           ssid: [info.ssid, [Validators.required]],
           wifiPass: ['*****'],
-          useNTP: [info.useNTP],
+          useNTP: [info.useNTP]
         });
         this.formSubject.next(this.form);
       });
@@ -77,18 +82,27 @@ export class NetworkEditComponent implements OnInit {
       .pipe(this.loadingService.lockUIUntilComplete())
       .subscribe({
         next: (response: any) => {
+           const targetHost = this.authService.getHostFromUrl(this.uri);
+
            // Check if response contains redirect information (hostname change)
            if (response && response.redirect) {
              const redirectResponse = response as ISystemUpdateResponse;
              if (redirectResponse.redirect) {
                let newHostname: string;
+               let redirectHost: string;
                try {
-                 newHostname = new URL(redirectResponse.redirect.url).hostname;
+                 const parsedRedirect = new URL(redirectResponse.redirect.url);
+                 newHostname = parsedRedirect.hostname;
+                 redirectHost = parsedRedirect.host;
                 } catch (error) {
                   console.error('Invalid redirect URL:', redirectResponse.redirect.url, error);
                   this.toastr.error('Failed to redirect due to invalid URL.');
                   return; // Skip redirect on malformed URL
                 }
+               const currentToken = this.authService.getCredentials(targetHost);
+               if (currentToken) {
+                 this.authService.setCredentials(redirectHost, currentToken);
+               }
                const redirectUrl = redirectResponse.redirect.url;
                const redirectDelay = redirectResponse.redirect.delay;
                
