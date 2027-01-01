@@ -661,7 +661,7 @@ components:
           description: User-set frequency step size in MHz for autotune, Performance mode only (0=use built-in vendor/overclock step sizes)
         autotuneBeyondVendor:
           type: integer
-          description: "Performance mode only - allow autotune past the vendor frequency table. With Max Frequency at 0 there is no fixed frequency cap: climbing stops on temperature (Max Temp, or 3C below the overtemp limit), power (Max Power Limit, or the board maximum) and stability. Higher risk of heat, instability and reduced chip lifespan."
+          description: "Performance mode only - allow autotune past the vendor frequency table. With Max Frequency at 0 there is no fixed frequency cap: climbing stops on temperature (Max Temp, or 2C below the overtemp limit), power (Max Power Limit, or the board maximum) and stability. Higher risk of heat, instability and reduced chip lifespan."
         isFirmwareUpdate:
           type: integer
           description: Whether a firmware update is currently in progress (0=no, 1=yes)
@@ -960,7 +960,7 @@ components:
               description: Exponentially averaged ASIC power over approximately one minute in watts
             errorRatePct:
               type: number
-              description: Current ASIC error rate in percent
+              description: ASIC error rate in percent, averaged over ~20 seconds
             efficiencyGhsW:
               type: number
               description: One-minute hashrate divided by averaged power in Gh/s per watt
@@ -1302,7 +1302,7 @@ components:
             - 0
         autotuneBeyondVendor:
           type: integer
-          description: "Performance mode only - allow autotune past the vendor frequency table. With Max Frequency at 0 there is no fixed frequency cap: climbing stops on temperature (Max Temp, or 3C below the overtemp limit), power (Max Power Limit, or the board maximum) and stability. Higher risk of heat, instability and reduced chip lifespan."
+          description: "Performance mode only - allow autotune past the vendor frequency table. With Max Frequency at 0 there is no fixed frequency cap: climbing stops on temperature (Max Temp, or 2C below the overtemp limit), power (Max Power Limit, or the board maximum) and stability. Higher risk of heat, instability and reduced chip lifespan."
           enum: [0,1]
           examples:
             - 0

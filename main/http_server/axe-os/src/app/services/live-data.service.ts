@@ -68,7 +68,7 @@ export class LiveDataService {
         // Buffer updates to handle bursts when tab is resumed (1000ms = 1Hz UI refresh)
         bufferTime(1000),
         filter(msgs => msgs.length > 0),
-        map(msgs => msgs.reduce((acc, curr) => ({ ...acc, ...curr }), {} as Partial<ISystemInfo>))
+        map(msgs => msgs.reduce((acc, curr) => this.mergeInfo(acc, curr), {} as Partial<ISystemInfo>))
       ),
       fallbackPolling$
     );
@@ -81,7 +81,7 @@ export class LiveDataService {
     );
 
     this.info$ = merge(initialInfo$, updates$).pipe(
-      scan((acc: ISystemInfo, curr: Partial<ISystemInfo>) => ({ ...acc, ...curr } as ISystemInfo), {} as ISystemInfo),
+      scan((acc: ISystemInfo, curr: Partial<ISystemInfo>) => this.mergeInfo(acc, curr) as ISystemInfo, {} as ISystemInfo),
       // Ensure we have at least once received a message with a recognizable field before emitting
       filter(info => !!info.version || !!info.uptimeSeconds),
       tap(info => {
@@ -90,6 +90,15 @@ export class LiveDataService {
       }),
       shareReplay(1)
     );
+  }
+
+  // The firmware only sends changed fields, also inside the nested autotune object.
+  private mergeInfo(acc: Partial<ISystemInfo>, curr: Partial<ISystemInfo>): Partial<ISystemInfo> {
+    const merged = { ...acc, ...curr };
+    if (acc.autotune && curr.autotune) {
+      merged.autotune = { ...acc.autotune, ...curr.autotune };
+    }
+    return merged;
   }
 
   public recordDomainHistory(info: ISystemInfo): void {
